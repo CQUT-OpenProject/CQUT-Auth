@@ -169,7 +169,7 @@ describe.skipIf(!databaseUrl)(
           1,
         );
         const indexes = await pool.query(
-          "select indexname from pg_indexes where tablename='management_sessions' and indexname='idx_management_sessions_subject_id'",
+          "select indexname from pg_indexes where schemaname='public' and tablename='management_sessions' and indexname='idx_management_sessions_subject_id'",
         );
         assert.equal(indexes.rowCount, 1);
       } finally {
