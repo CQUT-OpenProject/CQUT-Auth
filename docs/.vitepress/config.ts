@@ -14,6 +14,15 @@ export default defineConfig({
   ],
   themeConfig: {
     logo: "/logo.svg",
+    skipToContentLabel: "跳至正文",
+    navMenuLabel: "主导航",
+    mobileMenuLabel: "导航菜单",
+    extraMenuLabel: "更多选项",
+    sidebarMenuLabel: "目录",
+    returnToTopLabel: "返回顶部",
+    darkModeSwitchLabel: "外观",
+    lightModeSwitchTitle: "切换到浅色模式",
+    darkModeSwitchTitle: "切换到深色模式",
     nav: [
       { text: "指南", link: "/guide/introduction" },
       { text: "OIDC 接入", link: "/oidc/overview" },
@@ -66,6 +75,26 @@ export default defineConfig({
     ],
     search: {
       provider: "local",
+      options: {
+        translations: {
+          button: { buttonText: "搜索文档", buttonAriaLabel: "搜索文档" },
+          modal: {
+            displayDetails: "显示详细内容",
+            resetButtonTitle: "清空搜索",
+            backButtonTitle: "返回",
+            noResultsText: "未找到相关内容",
+            footer: {
+              selectText: "打开",
+              selectKeyAriaLabel: "回车键",
+              navigateText: "切换结果",
+              navigateUpKeyAriaLabel: "上方向键",
+              navigateDownKeyAriaLabel: "下方向键",
+              closeText: "关闭",
+              closeKeyAriaLabel: "退出键",
+            },
+          },
+        },
+      },
     },
     editLink: {
       pattern:
