@@ -1,5 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 
+const HTML_ESCAPES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
 export function base64Url(buffer: Buffer): string {
   return buffer.toString("base64url");
 }
@@ -17,35 +25,24 @@ export function sha256Base64Url(input: string): string {
 }
 
 export function parseCookies(raw: string | undefined): Record<string, string> {
-  if (!raw) {
-    return {};
-  }
-  return raw.split(";").reduce<Record<string, string>>((cookies, part) => {
-    const separatorIndex = part.indexOf("=");
-    if (separatorIndex <= 0) {
-      return cookies;
-    }
-    const key = part.slice(0, separatorIndex).trim();
-    if (key === "__proto__" || key === "constructor") {
-      return cookies;
-    }
-    const value = part.slice(separatorIndex + 1).trim();
+  const cookies: Record<string, string> = {};
+  if (!raw) return cookies;
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === "__proto__" || key === "constructor") continue;
     try {
-      cookies[key] = decodeURIComponent(value);
+      cookies[key] = decodeURIComponent(part.slice(eq + 1).trim());
     } catch {
       // Ignore malformed cookie values and let callers treat the cookie as absent.
     }
-    return cookies;
-  }, {});
+  }
+  return cookies;
 }
 
 export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+  return value.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]!);
 }
 
 export function parseScope(raw: string | undefined): string[] {
@@ -59,12 +56,6 @@ export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-/**
- * Sender addresses must be either `email@example.com` or
- * `Name <email@example.com>` (the space before `<` is mandatory for Resend).
- * normalizeEmailFromAddress repairs the common `Name<email>` typo so values
- * saved through the management panel are always deliverable.
- */
 export function normalizeEmailFromAddress(value: string): string {
   const match = value.trim().match(/^(.*?)\s*<\s*([^<>\s]+)\s*>$/);
   if (!match) return value.trim();

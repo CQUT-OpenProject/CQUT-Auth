@@ -1,76 +1,32 @@
 import { randomBytes } from "node:crypto";
 import { createClientSecretDigest } from "../crypto.js";
+import { ClientManagementError } from "../management/management-error.js";
+import {
+  assertAllowedKeys,
+  parsePositiveVersion,
+  parseText,
+} from "../management/request-body.js";
 import {
   ClientValidationError,
   validateManagedClientConfiguration,
   type ManagedClientType,
 } from "../oidc/client-config.js";
 import type {
-  ClientLifecycleStatus,
-  ClientRevisionStatus,
+  ClientSecurityMutationResult,
   ManagedOidcClientRecord,
   OidcClientAuditRecord,
   OidcClientRecord,
   OidcClientRepository,
   OidcClientRevisionRecord,
   OidcClientSecretRecord,
-  RevisionMutationResult,
 } from "../persistence/contracts.js";
-import { base64Url, randomId } from "../utils.js";
-import { ClientManagementError } from "../management/management-error.js";
-import {
-  assertAllowedKeys,
-  parsePositiveVersion,
-  parseText,
-  requireObject,
-} from "../management/request-body.js";
 import {
   ProjectAccessService,
   type ProjectAction,
   type ProjectActor,
   type ProjectWriteAuthorization,
 } from "../projects/project-access.js";
-
-type ClientActor = ProjectActor;
-
-type PublicClientRevision = {
-  revisionId: number;
-  revisionNumber: number;
-  status: ClientRevisionStatus;
-  redirectUris: string[];
-  postLogoutRedirectUris: string[];
-  scopeWhitelist: string[];
-  rejectionReason: string | null;
-  createdAt: string;
-  updatedAt: string;
-  version: number;
-};
-
-type PublicOidcClient = {
-  clientId: string;
-  projectId: string;
-  displayName: string;
-  description: string;
-  createdBySubjectId: string | null;
-  clientType: ManagedClientType;
-  requirePkce: boolean;
-  lifecycleStatus: ClientLifecycleStatus;
-  activeRevision: PublicClientRevision | null;
-  proposedRevision: PublicClientRevision | null;
-  secrets: PublicClientSecret[];
-  createdAt: string;
-  updatedAt: string;
-  clientVersion: number;
-};
-
-type PublicClientSecret = {
-  secretId: string;
-  status: OidcClientSecretRecord["status"];
-  createdAt: string;
-  expiresAt: string | null;
-  revokedAt: string | null;
-  version: number;
-};
+import { base64Url, randomId } from "../utils.js";
 
 type ServiceDependencies = {
   now?: () => Date;
@@ -86,172 +42,141 @@ type ServiceDependencies = {
   minimumSecretRotationIntervalSeconds?: number;
 };
 
-const configurationFields = [
+const CONFIG_FIELDS = [
   "redirectUris",
   "postLogoutRedirectUris",
   "scopeWhitelist",
 ] as const;
-const createFields = [
+const CREATE_FIELDS = [
   "clientType",
   "displayName",
   "description",
   "requirePkce",
-  ...configurationFields,
+  ...CONFIG_FIELDS,
 ] as const;
 
+function fail(
+  status: number,
+  code: string,
+  msg: string,
+  field?: string,
+  retryAfter?: number,
+): never {
+  throw new ClientManagementError(status, code, msg, field, retryAfter);
+}
+
+const ver = (body: Record<string, unknown>, key = "clientVersion") =>
+  parsePositiveVersion(body[key], key);
+
 export class ClientManagementService {
-  private readonly access: ProjectAccessService;
-  private readonly now: () => Date;
-  private readonly createClientId: () => string;
-  private readonly createSecret: () => string;
-  private readonly createSecretId: () => string;
-  private readonly digestSecret: (secret: string) => Promise<string>;
-  private readonly maxClientsPerProject: number;
-  private readonly maxClientsPerSubject: number;
-  private readonly adminQuotaExempt: boolean;
-  private readonly defaultSecretGraceSeconds: number;
-  private readonly maxSecretGraceSeconds: number;
-  private readonly minimumSecretRotationIntervalSeconds: number;
+  private readonly deps: Required<ServiceDependencies>;
 
   constructor(
     private readonly repository: OidcClientRepository,
-    projectAccess: ProjectAccessService,
+    private readonly access: ProjectAccessService,
     private readonly appEnv: string,
-    dependencies: ServiceDependencies = {},
+    d: ServiceDependencies = {},
   ) {
-    this.access = projectAccess;
-    this.now = dependencies.now ?? (() => new Date());
-    this.createClientId =
-      dependencies.createClientId ?? (() => randomId("client", 18));
-    this.createSecret =
-      dependencies.createSecret ?? (() => base64Url(randomBytes(32)));
-    this.createSecretId =
-      dependencies.createSecretId ?? (() => randomId("secret", 18));
-    this.digestSecret = dependencies.digestSecret ?? createClientSecretDigest;
-    this.maxClientsPerProject = dependencies.maxClientsPerProject ?? 10;
-    this.maxClientsPerSubject = dependencies.maxClientsPerSubject ?? 30;
-    this.adminQuotaExempt = dependencies.adminQuotaExempt ?? true;
-    this.defaultSecretGraceSeconds =
-      dependencies.defaultSecretGraceSeconds ?? 86_400;
-    this.maxSecretGraceSeconds = dependencies.maxSecretGraceSeconds ?? 604_800;
-    this.minimumSecretRotationIntervalSeconds =
-      dependencies.minimumSecretRotationIntervalSeconds ?? 0;
+    this.deps = {
+      now: d.now ?? (() => new Date()),
+      createClientId: d.createClientId ?? (() => randomId("client", 18)),
+      createSecret: d.createSecret ?? (() => base64Url(randomBytes(32))),
+      createSecretId: d.createSecretId ?? (() => randomId("secret", 18)),
+      digestSecret: d.digestSecret ?? createClientSecretDigest,
+      maxClientsPerProject: d.maxClientsPerProject ?? 10,
+      maxClientsPerSubject: d.maxClientsPerSubject ?? 30,
+      adminQuotaExempt: d.adminQuotaExempt ?? true,
+      defaultSecretGraceSeconds: d.defaultSecretGraceSeconds ?? 86_400,
+      maxSecretGraceSeconds: d.maxSecretGraceSeconds ?? 604_800,
+      minimumSecretRotationIntervalSeconds:
+        d.minimumSecretRotationIntervalSeconds ?? 0,
+    };
   }
 
-  async list(actor: ClientActor, projectId: string) {
+  async list(actor: ProjectActor, projectId: string) {
     await this.access.require(actor, projectId, "view");
-    const clients = await this.repository.listOidcClientsByProject(projectId);
-    return clients.map(toPublicClient);
+    return (await this.repository.listOidcClientsByProject(projectId)).map(
+      toPublicClient,
+    );
   }
 
-  async get(actor: ClientActor, projectId: string, clientId: string) {
+  async get(actor: ProjectActor, projectId: string, clientId: string) {
     return toPublicClient(
       await this.requireAccessible(actor, projectId, clientId, "view"),
     );
   }
 
-  async create(actor: ClientActor, projectId: string, raw: unknown) {
+  async create(actor: ProjectActor, projectId: string, raw: unknown) {
     await this.access.require(actor, projectId, "write_client");
-    this.assertAllowedKeys(raw, createFields);
-    const configuration = this.validate(raw);
-    const clientId = this.createClientId();
+    assertAllowedKeys(raw, CREATE_FIELDS);
+    const cfg = this.validate(raw);
+    const clientId = this.deps.createClientId();
     const secret =
-      configuration.clientType === "web" ? this.createSecret() : undefined;
-    const digest = secret ? await this.digestSecret(secret) : undefined;
-    const timestamp = this.now().toISOString();
+      cfg.clientType === "web" ? this.deps.createSecret() : undefined;
+    const digest = secret ? await this.deps.digestSecret(secret) : undefined;
+    const ts = this.deps.now().toISOString();
     const client: OidcClientRecord = {
       clientId,
       projectId,
-      displayName: configuration.displayName,
-      description: configuration.description,
+      displayName: cfg.displayName,
+      description: cfg.description,
       createdBySubjectId: actor.subjectId,
-      clientType: configuration.clientType,
+      clientType: cfg.clientType,
       autoConsent: false,
-      requirePkce: configuration.requirePkce,
+      requirePkce: cfg.requirePkce,
       lifecycleStatus: "active",
       activeRevisionId: null,
       authorizationGeneration: 1,
-      createdAt: timestamp,
-      updatedAt: timestamp,
+      createdAt: ts,
+      updatedAt: ts,
       version: 1,
     };
-    const revision: OidcClientRevisionRecord = {
-      revisionId: 0,
-      clientId,
-      revisionNumber: 1,
-      status: "approved",
-      redirectUris: configuration.redirectUris,
-      postLogoutRedirectUris: configuration.postLogoutRedirectUris,
-      scopeWhitelist: configuration.scopeWhitelist,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      version: 1,
-    };
-    const secretRecord: OidcClientSecretRecord | undefined = digest
-      ? {
-          secretId: this.createSecretId(),
-          clientId,
-          secretDigest: digest,
-          status: "active",
-          createdAt: timestamp,
-          expiresAt: null,
-          revokedAt: null,
-          version: 1,
-        }
+    const secretRecord = digest
+      ? this.newSecret(clientId, digest, ts)
       : undefined;
     const audits = [
-      this.audit(
+      audit(
         actor,
         clientId,
         "client.created",
         ["clientType", "displayName", "description"],
-        timestamp,
-        {
-          newClientStatus: "active",
-        },
+        ts,
+        { newClientStatus: "active" },
       ),
-      this.audit(
-        actor,
-        clientId,
-        "revision.created",
-        configurationFields,
-        timestamp,
-        {
-          newRevisionStatus: "approved",
-        },
-      ),
-      this.audit(
-        actor,
-        clientId,
-        "revision.activated",
-        configurationFields,
-        timestamp,
-        {
-          newClientStatus: "active",
-        },
-      ),
+      audit(actor, clientId, "revision.created", CONFIG_FIELDS, ts, {
+        newRevisionStatus: "approved",
+      }),
+      audit(actor, clientId, "revision.activated", CONFIG_FIELDS, ts, {
+        newClientStatus: "active",
+      }),
+      ...(secretRecord
+        ? [
+            audit(
+              actor,
+              clientId,
+              "client.secret_generated",
+              ["status", "createdAt"],
+              ts,
+              { secretId: secretRecord.secretId },
+            ),
+          ]
+        : []),
     ];
-    if (secretRecord)
-      audits.push({
-        ...this.audit(
-          actor,
-          clientId,
-          "client.secret_generated",
-          ["status", "createdAt"],
-          timestamp,
-        ),
-        secretId: secretRecord.secretId,
-      });
     const created = await this.repository.createOidcClient(
       client,
-      revision,
+      revisionFrom(cfg, clientId, 1, ts),
       secretRecord,
       audits,
-      actor.isAdmin && this.adminQuotaExempt ? undefined : this.projectLimits(),
-      this.authorization(actor, projectId, "write_client"),
+      actor.isAdmin && this.deps.adminQuotaExempt
+        ? undefined
+        : {
+            maxNonDisabledClients: this.deps.maxClientsPerProject,
+            maxNonDisabledClientsPerSubject: this.deps.maxClientsPerSubject,
+          },
+      { actor, projectId, action: "write_client" },
     );
     if (!created)
-      throw new ClientManagementError(
+      fail(
         409,
         "client_quota_exceeded",
         "client quota exceeded for this project",
@@ -263,355 +188,269 @@ export class ClientManagementService {
   }
 
   async update(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     raw: unknown,
   ) {
-    const body = this.requireObject(raw);
-    this.assertAllowedKeys(body, [
-      "clientVersion",
-      "displayName",
-      "description",
-      "requirePkce",
-    ]);
-    const current = await this.requireAccessible(
+    const { body, current, authorization } = await this.loadWritable(
       actor,
       projectId,
       clientId,
       "write_client",
+      raw,
+      ["clientVersion", "displayName", "description", "requirePkce"],
     );
-    this.requireEnabled(current);
-    const clientVersion = this.parseVersion(
-      body["clientVersion"],
-      "clientVersion",
-    );
+    const c = current.client;
     const displayName =
       body["displayName"] === undefined
-        ? current.client.displayName
-        : this.parseText(body["displayName"], "displayName", 1, 100);
+        ? c.displayName
+        : parseText(body["displayName"], "displayName", 1, 100);
     const description =
       body["description"] === undefined
-        ? current.client.description
-        : this.parseText(body["description"], "description", 0, 1000);
+        ? c.description
+        : parseText(body["description"], "description", 0, 1000);
     const requirePkce =
       body["requirePkce"] === undefined
-        ? current.client.requirePkce
-        : this.parseRequirePkce(body["requirePkce"], current.client.clientType);
-    const changedFields = [
-      ...(displayName !== current.client.displayName ? ["displayName"] : []),
-      ...(description !== current.client.description ? ["description"] : []),
-      ...(requirePkce !== current.client.requirePkce ? ["requirePkce"] : []),
+        ? c.requirePkce
+        : parseRequirePkce(body["requirePkce"], c.clientType);
+    const changed = [
+      ...(displayName !== c.displayName ? ["displayName"] : []),
+      ...(description !== c.description ? ["description"] : []),
+      ...(requirePkce !== c.requirePkce ? ["requirePkce"] : []),
     ];
-    if (!changedFields.length)
-      throw new ClientManagementError(
-        400,
-        "invalid_request",
-        "at least one client field must change",
-      );
-    const timestamp = this.now().toISOString();
+    if (!changed.length)
+      fail(400, "invalid_request", "at least one client field must change");
+    const ts = this.deps.now().toISOString();
     const updated = await this.repository.updateOidcClientMetadata(
       clientId,
-      { displayName, description, requirePkce, updatedAt: timestamp },
-      clientVersion,
-      this.audit(actor, clientId, "client.updated", changedFields, timestamp),
-      this.authorization(actor, projectId, "write_client"),
+      { displayName, description, requirePkce, updatedAt: ts },
+      ver(body),
+      audit(actor, clientId, "client.updated", changed, ts),
+      authorization,
     );
-    return toPublicClient(this.requireUpdated(updated));
+    return toPublicClient(requireUpdated(updated));
   }
 
   async saveRevision(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     raw: unknown,
   ) {
-    const body = this.requireObject(raw);
-    this.assertAllowedKeys(body, [...configurationFields]);
-    const current = await this.requireAccessible(
+    const { body, current, authorization } = await this.loadWritable(
       actor,
       projectId,
       clientId,
       "write_client",
+      raw,
+      CONFIG_FIELDS,
     );
-    this.requireEnabled(current);
     const base = current.activeRevision;
     if (!base)
-      throw new ClientManagementError(
-        409,
-        "invalid_revision_state",
-        "client has no active revision",
-      );
-    const configuration = this.validate({
+      fail(409, "invalid_revision_state", "client has no active revision");
+    const cfg = this.validate({
       clientType: current.client.clientType,
       displayName: current.client.displayName,
       description: current.client.description,
       ...Object.fromEntries(
-        configurationFields.map((field) => [
-          field,
-          body[field] === undefined ? base[field] : body[field],
+        CONFIG_FIELDS.map((f) => [
+          f,
+          body[f] === undefined ? base[f] : body[f],
         ]),
       ),
     });
-    const changedFields = configurationFields.filter(
-      (field) =>
-        JSON.stringify(configuration[field]) !== JSON.stringify(base[field]),
+    const changed = CONFIG_FIELDS.filter(
+      (f) => JSON.stringify(cfg[f]) !== JSON.stringify(base[f]),
     );
-    if (!changedFields.length)
-      throw new ClientManagementError(
-        400,
-        "invalid_request",
-        "at least one revision field must change",
-      );
-    const timestamp = this.now().toISOString();
-    const revisionNumber = base.revisionNumber + 1;
-    const next = this.revisionFrom(
-      configuration,
-      clientId,
-      revisionNumber,
-      "approved",
-      timestamp,
-    );
-    const audits = [
-      this.audit(
-        actor,
-        clientId,
-        "revision.created",
-        changedFields,
-        timestamp,
-        {
-          newRevisionStatus: "approved",
-        },
-      ),
-      this.audit(
-        actor,
-        clientId,
-        "revision.activated",
-        configurationFields,
-        timestamp,
-        {
-          previousClientStatus: current.client.lifecycleStatus,
-          newClientStatus: "active",
-        },
-      ),
-    ];
+    if (!changed.length)
+      fail(400, "invalid_request", "at least one revision field must change");
+    const ts = this.deps.now().toISOString();
     const updated = await this.repository.saveOidcClientRevision(
       clientId,
-      next,
-      null,
-      null,
-      audits,
-      undefined,
-      this.authorization(actor, projectId, "write_client"),
+      revisionFrom(cfg, clientId, base.revisionNumber + 1, ts),
+      [
+        audit(actor, clientId, "revision.created", changed, ts, {
+          newRevisionStatus: "approved",
+        }),
+        audit(actor, clientId, "revision.activated", CONFIG_FIELDS, ts, {
+          previousClientStatus: current.client.lifecycleStatus,
+          newClientStatus: "active",
+        }),
+      ],
+      authorization,
     );
-    return toPublicClient(this.requireRevisionUpdated(updated));
+    if (updated.status === "version_conflict") conflict();
+    return toPublicClient(updated.client);
   }
 
   async rotateSecret(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     raw: unknown,
   ) {
-    const body = this.requireObject(raw);
-    this.assertAllowedKeys(body, ["clientVersion", "gracePeriodSeconds"]);
-    const current = await this.requireAccessible(
+    const { body, current, authorization } = await this.loadWritable(
       actor,
       projectId,
       clientId,
       "rotate_secret",
+      raw,
+      ["clientVersion", "gracePeriodSeconds"],
     );
-    this.requireEnabled(current);
-    if (current.client.clientType !== "web") {
-      throw new ClientManagementError(
-        409,
-        "invalid_client_type",
-        "only web clients have client secrets",
-      );
-    }
-    const clientVersion = this.parseVersion(
-      body["clientVersion"],
-      "clientVersion",
-    );
-    const gracePeriodSeconds = this.parseGracePeriod(
-      body["gracePeriodSeconds"],
-    );
-    if (current.client.version !== clientVersion) {
-      throw new ClientManagementError(
-        409,
-        "version_conflict",
-        "client changed concurrently",
-      );
-    }
+    if (current.client.clientType !== "web")
+      fail(409, "invalid_client_type", "only web clients have client secrets");
+    const clientVersion = ver(body);
+    const graceSec = this.parseGrace(body["gracePeriodSeconds"]);
+    if (current.client.version !== clientVersion)
+      fail(409, "version_conflict", "client changed concurrently");
     // Cheap checks before scrypt digest work; repo re-checks under lock.
-    const preflightNow = this.now().getTime();
-    const usableSecrets = current.secrets.filter(
-      (secret) =>
-        secret.status === "active" ||
-        (secret.status === "retiring" &&
-          secret.expiresAt !== null &&
-          new Date(secret.expiresAt).getTime() > preflightNow),
+    const nowMs = this.deps.now().getTime();
+    const usable = current.secrets.filter(
+      (s) =>
+        s.status === "active" ||
+        (s.status === "retiring" &&
+          s.expiresAt !== null &&
+          Date.parse(s.expiresAt) > nowMs),
     );
-    if (usableSecrets.length >= 2) {
-      throw new ClientManagementError(
-        409,
-        "secret_limit_exceeded",
-        "client already has two usable secrets",
-      );
-    }
-    const newestSecret = current.secrets[0];
-    if (newestSecret && this.minimumSecretRotationIntervalSeconds > 0) {
-      const retryAfterSeconds = Math.ceil(
-        (new Date(newestSecret.createdAt).getTime() +
-          this.minimumSecretRotationIntervalSeconds * 1000 -
-          preflightNow) /
+    if (usable.length >= 2)
+      requireSecurityUpdated({ status: "secret_limit_exceeded" });
+    const newest = current.secrets[0];
+    if (newest && this.deps.minimumSecretRotationIntervalSeconds > 0) {
+      const retry = Math.ceil(
+        (Date.parse(newest.createdAt) +
+          this.deps.minimumSecretRotationIntervalSeconds * 1000 -
+          nowMs) /
           1000,
       );
-      if (retryAfterSeconds > 0) {
-        throw new ClientManagementError(
-          429,
-          "rate_limited",
-          `secret rotation cooldown active; retry after ${retryAfterSeconds} seconds`,
-          undefined,
-          retryAfterSeconds,
-        );
-      }
+      if (retry > 0)
+        requireSecurityUpdated({
+          status: "secret_rotation_cooldown",
+          retryAfterSeconds: retry,
+        });
     }
-    const value = this.createSecret();
-    const timestamp = this.now().toISOString();
-    const secret: OidcClientSecretRecord = {
-      secretId: this.createSecretId(),
+    const value = this.deps.createSecret();
+    const ts = this.deps.now().toISOString();
+    const secret = this.newSecret(
       clientId,
-      secretDigest: await this.digestSecret(value),
-      status: "active",
-      createdAt: timestamp,
-      expiresAt: null,
-      revokedAt: null,
-      version: 1,
-    };
+      await this.deps.digestSecret(value),
+      ts,
+    );
     const result = await this.repository.rotateOidcClientSecret(
       clientId,
       secret,
       clientVersion,
-      gracePeriodSeconds,
-      this.minimumSecretRotationIntervalSeconds,
-      {
-        ...this.audit(
-          actor,
-          clientId,
-          "client.secret_rotated",
-          ["status", "expiresAt"],
-          timestamp,
-        ),
-        secretId: secret.secretId,
-        reason: `grace_period_seconds=${gracePeriodSeconds}`,
-      },
-      this.authorization(actor, projectId, "rotate_secret"),
+      graceSec,
+      this.deps.minimumSecretRotationIntervalSeconds,
+      audit(
+        actor,
+        clientId,
+        "client.secret_rotated",
+        ["status", "expiresAt"],
+        ts,
+        {
+          secretId: secret.secretId,
+          reason: `grace_period_seconds=${graceSec}`,
+        },
+      ),
+      authorization,
     );
-    const updated = this.requireSecurityUpdated(result);
-    const persistedSecret =
+    const updated = requireSecurityUpdated(result);
+    const persisted =
       result.status === "updated" && result.secret ? result.secret : secret;
     return {
       client: toPublicClient(updated),
-      secret: {
-        ...toPublicSecret(persistedSecret),
-        value,
-      },
+      secret: { ...toPublicSecret(persisted), value },
     };
   }
 
   async revokeSecret(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     secretId: string,
     raw: unknown,
   ) {
-    const body = this.requireObject(raw);
-    this.assertAllowedKeys(body, ["clientVersion", "secretVersion"]);
-    const current = await this.requireAccessible(
+    const { body, authorization } = await this.loadWritable(
       actor,
       projectId,
       clientId,
       "revoke_secret",
+      raw,
+      ["clientVersion", "secretVersion"],
     );
-    this.requireEnabled(current);
-    const timestamp = this.now().toISOString();
+    const ts = this.deps.now().toISOString();
     const result = await this.repository.revokeOidcClientSecret(
       clientId,
       secretId,
-      this.parseVersion(body["clientVersion"], "clientVersion"),
-      this.parseVersion(body["secretVersion"], "secretVersion"),
-      timestamp,
-      {
-        ...this.audit(
-          actor,
-          clientId,
-          "client.secret_revoked",
-          ["status", "revokedAt"],
-          timestamp,
-        ),
-        secretId,
-      },
-      this.authorization(actor, projectId, "revoke_secret"),
+      ver(body),
+      ver(body, "secretVersion"),
+      ts,
+      audit(
+        actor,
+        clientId,
+        "client.secret_revoked",
+        ["status", "revokedAt"],
+        ts,
+        { secretId },
+      ),
+      authorization,
     );
-    return toPublicClient(this.requireSecurityUpdated(result));
+    return toPublicClient(requireSecurityUpdated(result));
   }
 
   async revokeAuthorizations(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     raw: unknown,
   ) {
-    const body = this.requireObject(raw);
-    this.assertAllowedKeys(body, ["clientVersion"]);
-    const current = await this.requireAccessible(
+    const { body, authorization } = await this.loadWritable(
       actor,
       projectId,
       clientId,
       "revoke_authorizations",
+      raw,
+      ["clientVersion"],
     );
-    this.requireEnabled(current);
-    const timestamp = this.now().toISOString();
+    const ts = this.deps.now().toISOString();
     const updated = await this.repository.revokeOidcClientAuthorizations(
       clientId,
-      this.parseVersion(body["clientVersion"], "clientVersion"),
-      timestamp,
-      this.audit(
+      ver(body),
+      ts,
+      audit(
         actor,
         clientId,
         "client.authorizations_revoked",
         ["authorizations", "authorizationGeneration"],
-        timestamp,
+        ts,
       ),
-      this.authorization(actor, projectId, "revoke_authorizations"),
+      authorization,
     );
-    return toPublicClient(this.requireUpdated(updated));
+    return toPublicClient(requireUpdated(updated));
   }
 
   async disable(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     raw: unknown,
   ) {
-    const body = this.requireObject(raw);
-    this.assertAllowedKeys(body, ["clientVersion"]);
-    const current = await this.requireAccessible(
+    const { body, current, authorization } = await this.loadWritable(
       actor,
       projectId,
       clientId,
       "disable_client",
+      raw,
+      ["clientVersion"],
     );
-    this.requireEnabled(current);
-    const timestamp = this.now().toISOString();
+    const ts = this.deps.now().toISOString();
     const updated = await this.repository.disableOidcClient(
       clientId,
-      this.parseVersion(body["clientVersion"], "clientVersion"),
-      timestamp,
+      ver(body),
+      ts,
       [
-        this.audit(
+        audit(
           actor,
           clientId,
           "client.emergency_disabled",
@@ -621,50 +460,55 @@ export class ClientManagementService {
             "authorizations",
             "authorizationGeneration",
           ],
-          timestamp,
+          ts,
           {
             previousClientStatus: current.client.lifecycleStatus,
             newClientStatus: "disabled",
           },
         ),
       ],
-      this.authorization(actor, projectId, "disable_client"),
+      authorization,
     );
-    return toPublicClient(this.requireUpdated(updated));
+    return toPublicClient(requireUpdated(updated));
   }
 
-  private projectLimits() {
+  private async loadWritable(
+    actor: ProjectActor,
+    projectId: string,
+    clientId: string,
+    action: ProjectWriteAuthorization["action"],
+    raw: unknown,
+    allowedKeys: readonly string[],
+  ) {
+    const body = assertAllowedKeys(raw, allowedKeys);
+    const current = await this.requireAccessible(
+      actor,
+      projectId,
+      clientId,
+      action,
+    );
+    if (current.client.lifecycleStatus === "disabled")
+      fail(409, "invalid_client_state", "disabled clients cannot be modified");
     return {
-      maxNonDisabledClients: this.maxClientsPerProject,
-      maxNonDisabledClientsPerSubject: this.maxClientsPerSubject,
+      body,
+      current,
+      authorization: { actor, projectId, action } as ProjectWriteAuthorization,
     };
   }
 
-  private authorization(
-    actor: ClientActor,
-    projectId: string,
-    action: ProjectWriteAuthorization["action"],
-  ): ProjectWriteAuthorization {
-    return { actor, projectId, action };
-  }
-
-  private revisionFrom(
-    configuration: ReturnType<ClientManagementService["validate"]>,
+  private newSecret(
     clientId: string,
-    revisionNumber: number,
-    status: ClientRevisionStatus,
-    timestamp: string,
-  ): OidcClientRevisionRecord {
+    secretDigest: string,
+    createdAt: string,
+  ): OidcClientSecretRecord {
     return {
-      revisionId: 0,
+      secretId: this.deps.createSecretId(),
       clientId,
-      revisionNumber,
-      status,
-      redirectUris: configuration.redirectUris,
-      postLogoutRedirectUris: configuration.postLogoutRedirectUris,
-      scopeWhitelist: configuration.scopeWhitelist,
-      createdAt: timestamp,
-      updatedAt: timestamp,
+      secretDigest,
+      status: "active",
+      createdAt,
+      expiresAt: null,
+      revokedAt: null,
       version: 1,
     };
   }
@@ -674,220 +518,178 @@ export class ClientManagementService {
       return validateManagedClientConfiguration(raw, this.appEnv);
     } catch (error) {
       if (error instanceof ClientValidationError)
-        throw new ClientManagementError(
-          400,
-          "invalid_client_metadata",
-          error.message,
-          error.field,
-        );
+        fail(400, "invalid_client_metadata", error.message, error.field);
       throw error;
     }
   }
 
   private async requireAccessible(
-    actor: ClientActor,
+    actor: ProjectActor,
     projectId: string,
     clientId: string,
     action: ProjectAction,
   ) {
     await this.access.require(actor, projectId, action);
-    const managed = await this.requireProjectClient(projectId, clientId);
-    return managed;
-  }
-
-  private async requireProjectClient(projectId: string, clientId: string) {
-    const managed = await this.requireExisting(clientId);
-    if (managed.client.projectId !== projectId)
-      throw new ClientManagementError(404, "not_found", "client not found");
-    return managed;
-  }
-
-  private async requireExisting(clientId: string) {
     const managed = await this.repository.findManagedOidcClient(clientId);
-    if (!managed)
-      throw new ClientManagementError(404, "not_found", "client not found");
+    if (!managed || managed.client.projectId !== projectId)
+      fail(404, "not_found", "client not found");
     return managed;
   }
 
-  private requireEnabled(managed: ManagedOidcClientRecord) {
-    if (managed.client.lifecycleStatus === "disabled")
-      throw new ClientManagementError(
-        409,
-        "invalid_client_state",
-        "disabled clients cannot be modified",
-      );
-  }
-
-  private requireUpdated(value: ManagedOidcClientRecord | null) {
-    if (!value) this.conflict();
-    return value;
-  }
-
-  private requireRevisionUpdated(result: RevisionMutationResult) {
-    if (result.status === "version_conflict") this.conflict();
-    return result.client;
-  }
-
-  private conflict(): never {
-    throw new ClientManagementError(
-      409,
-      "version_conflict",
-      "client revision was modified; reload and retry",
-    );
-  }
-
-  private requireObject(raw: unknown): Record<string, unknown> {
-    return requireObject(raw);
-  }
-
-  private assertAllowedKeys(raw: unknown, allowed: readonly string[]) {
-    assertAllowedKeys(raw, allowed);
-  }
-
-  private parseVersion(value: unknown, field: string) {
-    return parsePositiveVersion(value, field);
-  }
-
-  private parseGracePeriod(value: unknown) {
-    if (value === undefined) return this.defaultSecretGraceSeconds;
+  private parseGrace(value: unknown) {
+    if (value === undefined) return this.deps.defaultSecretGraceSeconds;
     if (
       !Number.isInteger(value) ||
       Number(value) < 0 ||
-      Number(value) > this.maxSecretGraceSeconds
+      Number(value) > this.deps.maxSecretGraceSeconds
     ) {
-      throw new ClientManagementError(
+      fail(
         400,
         "invalid_request",
-        `gracePeriodSeconds must be an integer between 0 and ${this.maxSecretGraceSeconds}`,
+        `gracePeriodSeconds must be an integer between 0 and ${this.deps.maxSecretGraceSeconds}`,
         "gracePeriodSeconds",
       );
     }
     return Number(value);
   }
-
-  private requireSecurityUpdated(
-    result: Awaited<ReturnType<OidcClientRepository["rotateOidcClientSecret"]>>,
-  ) {
-    if (result.status === "secret_limit_exceeded") {
-      throw new ClientManagementError(
-        409,
-        "secret_limit_exceeded",
-        "client already has two usable secrets",
-      );
-    }
-    if (result.status === "secret_not_found") {
-      throw new ClientManagementError(404, "not_found", "secret not found");
-    }
-    if (result.status === "secret_rotation_cooldown") {
-      throw new ClientManagementError(
-        429,
-        "rate_limited",
-        `secret rotation cooldown active; retry after ${result.retryAfterSeconds} seconds`,
-        undefined,
-        result.retryAfterSeconds,
-      );
-    }
-    if (result.status === "version_conflict") this.conflict();
-    return result.client;
-  }
-
-  // PKCE 默认开启。SPA(公开客户端)必须开启,不允许关闭(RFC 9700)。
-  private parseRequirePkce(value: unknown, clientType: ManagedClientType) {
-    if (typeof value !== "boolean")
-      throw new ClientManagementError(
-        400,
-        "invalid_request",
-        "requirePkce must be a boolean",
-        "requirePkce",
-      );
-    if (clientType === "spa" && value === false)
-      throw new ClientManagementError(
-        400,
-        "invalid_request",
-        "SPA clients must keep PKCE enabled",
-        "requirePkce",
-      );
-    return value;
-  }
-
-  private parseText(value: unknown, field: string, min: number, max: number) {
-    return parseText(value, field, min, max);
-  }
-
-  private audit(
-    actor: ClientActor,
-    clientId: string,
-    action: OidcClientAuditRecord["action"],
-    changedFields: readonly string[],
-    createdAt: string,
-    states: Partial<
-      Pick<
-        OidcClientAuditRecord,
-        | "previousClientStatus"
-        | "newClientStatus"
-        | "previousRevisionStatus"
-        | "newRevisionStatus"
-      >
-    > = {},
-  ): OidcClientAuditRecord {
-    return {
-      clientId,
-      actorSubjectId: actor.subjectId,
-      action,
-      changedFields: [...changedFields],
-      ...states,
-      ...(actor.sourceIp ? { sourceIp: actor.sourceIp } : {}),
-      createdAt,
-    };
-  }
 }
 
-function toPublicClient(managed: ManagedOidcClientRecord): PublicOidcClient {
-  const client = managed.client;
+function conflict(): never {
+  fail(
+    409,
+    "version_conflict",
+    "client revision was modified; reload and retry",
+  );
+}
+const requireUpdated = (v: ManagedOidcClientRecord | null) => v ?? conflict();
+
+function requireSecurityUpdated(result: ClientSecurityMutationResult) {
+  if (result.status === "secret_limit_exceeded")
+    fail(409, "secret_limit_exceeded", "client already has two usable secrets");
+  if (result.status === "secret_not_found")
+    fail(404, "not_found", "secret not found");
+  if (result.status === "secret_rotation_cooldown") {
+    fail(
+      429,
+      "rate_limited",
+      `secret rotation cooldown active; retry after ${result.retryAfterSeconds} seconds`,
+      undefined,
+      result.retryAfterSeconds,
+    );
+  }
+  if (result.status !== "updated") conflict();
+  return result.client;
+}
+
+// PKCE 默认开启。SPA(公开客户端)必须开启,不允许关闭(RFC 9700)。
+function parseRequirePkce(value: unknown, clientType: ManagedClientType) {
+  if (typeof value !== "boolean")
+    fail(
+      400,
+      "invalid_request",
+      "requirePkce must be a boolean",
+      "requirePkce",
+    );
+  if (clientType === "spa" && !value)
+    fail(
+      400,
+      "invalid_request",
+      "SPA clients must keep PKCE enabled",
+      "requirePkce",
+    );
+  return value;
+}
+
+function revisionFrom(
+  cfg: ReturnType<typeof validateManagedClientConfiguration>,
+  clientId: string,
+  revisionNumber: number,
+  ts: string,
+): OidcClientRevisionRecord {
   return {
-    clientId: client.clientId,
-    projectId: client.projectId,
-    displayName: client.displayName,
-    description: client.description,
-    createdBySubjectId: client.createdBySubjectId,
-    clientType: client.clientType,
-    requirePkce: client.requirePkce,
-    lifecycleStatus: client.lifecycleStatus,
-    activeRevision: toPublicRevision(managed.activeRevision),
-    proposedRevision: toPublicRevision(managed.proposedRevision),
-    secrets: managed.secrets.map(toPublicSecret),
-    createdAt: client.createdAt,
-    updatedAt: client.updatedAt,
-    clientVersion: client.version,
+    revisionId: 0,
+    clientId,
+    revisionNumber,
+    status: "approved",
+    redirectUris: cfg.redirectUris,
+    postLogoutRedirectUris: cfg.postLogoutRedirectUris,
+    scopeWhitelist: cfg.scopeWhitelist,
+    createdAt: ts,
+    updatedAt: ts,
+    version: 1,
   };
 }
 
-function toPublicSecret(secret: OidcClientSecretRecord): PublicClientSecret {
+function audit(
+  actor: ProjectActor,
+  clientId: string,
+  action: OidcClientAuditRecord["action"],
+  changedFields: readonly string[],
+  createdAt: string,
+  extra: Partial<OidcClientAuditRecord> = {},
+): OidcClientAuditRecord {
   return {
-    secretId: secret.secretId,
-    status: secret.status,
-    createdAt: secret.createdAt,
-    expiresAt: secret.expiresAt,
-    revokedAt: secret.revokedAt,
-    version: secret.version,
+    clientId,
+    actorSubjectId: actor.subjectId,
+    action,
+    changedFields: [...changedFields],
+    ...(actor.sourceIp ? { sourceIp: actor.sourceIp } : {}),
+    createdAt,
+    ...extra,
   };
 }
 
-function toPublicRevision(
-  revision: OidcClientRevisionRecord | null,
-): PublicClientRevision | null {
-  return revision
-    ? {
-        revisionId: revision.revisionId,
-        revisionNumber: revision.revisionNumber,
-        status: revision.status,
-        redirectUris: revision.redirectUris,
-        postLogoutRedirectUris: revision.postLogoutRedirectUris,
-        scopeWhitelist: revision.scopeWhitelist,
-        rejectionReason: revision.rejectionReason ?? null,
-        createdAt: revision.createdAt,
-        updatedAt: revision.updatedAt,
-        version: revision.version,
-      }
-    : null;
+// Explicit allowlist projections: never leak secretDigest, autoConsent, or internal generation.
+function toPublicClient({
+  client: c,
+  activeRevision,
+  proposedRevision,
+  secrets,
+}: ManagedOidcClientRecord) {
+  return {
+    clientId: c.clientId,
+    projectId: c.projectId,
+    displayName: c.displayName,
+    description: c.description,
+    createdBySubjectId: c.createdBySubjectId,
+    clientType: c.clientType,
+    requirePkce: c.requirePkce,
+    lifecycleStatus: c.lifecycleStatus,
+    activeRevision: toPublicRevision(activeRevision),
+    proposedRevision: toPublicRevision(proposedRevision),
+    secrets: secrets.map(toPublicSecret),
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    clientVersion: c.version,
+  };
 }
+
+const toPublicSecret = ({
+  secretId,
+  status,
+  createdAt,
+  expiresAt,
+  revokedAt,
+  version,
+}: OidcClientSecretRecord) => ({
+  secretId,
+  status,
+  createdAt,
+  expiresAt,
+  revokedAt,
+  version,
+});
+
+const toPublicRevision = (r: OidcClientRevisionRecord | null) =>
+  r && {
+    revisionId: r.revisionId,
+    revisionNumber: r.revisionNumber,
+    status: r.status,
+    redirectUris: r.redirectUris,
+    postLogoutRedirectUris: r.postLogoutRedirectUris,
+    scopeWhitelist: r.scopeWhitelist,
+    rejectionReason: r.rejectionReason ?? null,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    version: r.version,
+  };

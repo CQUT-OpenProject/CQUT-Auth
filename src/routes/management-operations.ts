@@ -1,19 +1,20 @@
-import type { RequestHandler, Router } from "express";
-import type { StaticConfig } from "../config.js";
+import type { Request, RequestHandler, Response, Router } from "express";
 import { ClientManagementService } from "../clients/client-management.service.js";
+import type { StaticConfig } from "../config.js";
 import { ClientManagementError } from "../management/management-error.js";
-import { ProjectManagementService } from "../projects/project-management.service.js";
 import {
+  consumeRateLimitChecks,
   RateLimitService,
   resetRateLimitKeys,
 } from "../persistence/rate-limit.service.js";
+import { ProjectManagementService } from "../projects/project-management.service.js";
 import type { RuntimePolicyModule } from "../runtime-policy.js";
 import { sha256 } from "../utils.js";
-import { enforceRateLimits } from "./management-rate-limit.js";
 import {
   routeParam,
-  type ManagementRouteGuard,
   writeRateLimited,
+  type ManagementAuth,
+  type ManagementRouteGuard,
 } from "./management-shared.js";
 
 export type ManagementOperationsScope = {
@@ -34,9 +35,22 @@ export type ManagementOperationsDeps = {
   withMutation: ManagementRouteGuard;
   scope?: ManagementOperationsScope;
   emailSettings?: RuntimePolicyModule;
-  onRestartRequested?: () => void;
-  requireAdmin?: (actor: { isAdmin: boolean }) => void;
+  onRestartRequested?: (() => void) | undefined;
 };
+
+const P = "/projects/:projectId";
+const C = `${P}/clients/:clientId`;
+
+function requireAdmin(actor: { isAdmin: boolean }) {
+  if (!actor.isAdmin)
+    throw new ClientManagementError(
+      403,
+      "access_denied",
+      "administrator access is required",
+    );
+}
+const parseLimit = (req: Request) =>
+  Math.min(100, Math.max(1, Number(req.query["limit"] ?? 50) || 50));
 
 export function registerManagementOperations(deps: ManagementOperationsDeps) {
   const {
@@ -51,489 +65,318 @@ export function registerManagementOperations(deps: ManagementOperationsDeps) {
     withMutation,
     emailSettings,
     onRestartRequested,
-    requireAdmin = defaultRequireAdmin,
   } = deps;
-  const scope = {
-    includeAuditLogs: false,
-    includeClientSafety: false,
-    includeSettings: false,
-    ...deps.scope,
+  const scope = deps.scope ?? {};
+  const pid = (req: Request) => routeParam(req, "projectId");
+  const cid = (req: Request) => routeParam(req, "clientId");
+
+  const read = (
+    path: string,
+    handler: (auth: ManagementAuth, req: Request) => Promise<unknown>,
+    adminOnly = false,
+  ) => {
+    router.get(path, (req, res, next) =>
+      withActor(req, res, next, async (auth) => {
+        if (adminOnly) requireAdmin(auth.actor);
+        res.json(await handler(auth, req));
+      }),
+    );
   };
 
-  router.get("/projects", async (request, response, next) => {
-    await withActor(request, response, next, async (auth) => {
-      response.json({ projects: await projects.list(auth.actor) });
-    });
-  });
+  const mutate = (
+    method: "post" | "put" | "patch" | "delete",
+    path: string,
+    handler: (
+      auth: ManagementAuth,
+      req: Request,
+      res: Response,
+    ) => Promise<unknown>,
+    opts: {
+      status?: number;
+      adminOnly?: boolean;
+      notifyClients?: boolean;
+      parseJson?: boolean;
+    } = {},
+  ) => {
+    const run: RequestHandler = (req, res, next) =>
+      withMutation(req, res, next, async (auth) => {
+        if (opts.adminOnly) requireAdmin(auth.actor);
+        const body = await handler(auth, req, res);
+        if (res.headersSent) return;
+        if (opts.notifyClients) onClientsChanged();
+        res.status(opts.status ?? 200).json(body);
+      });
+    if (opts.parseJson === false) router[method](path, run);
+    else router[method](path, jsonParser, run);
+  };
 
-  router.post("/projects", jsonParser, async (request, response, next) => {
-    await withMutation(request, response, next, async (auth) => {
-      if (!(auth.actor.isAdmin && config.managementProjectQuotaAdminExempt)) {
-        const { decision, consumedKeys } = await enforceRateLimits(
-          rateLimitService,
+  const withRateLimit = async <T>(
+    res: Response,
+    prefix: string,
+    pairs: Array<[string, number]>,
+    windowSeconds: number,
+    message: string,
+    fn: () => Promise<T>,
+  ): Promise<T | undefined> => {
+    const { decision, consumedKeys } = await consumeRateLimitChecks(
+      rateLimitService,
+      pairs.map(([k, max]) => ({
+        key: `oidc:management:${prefix}:${k}`,
+        max,
+        windowSeconds,
+      })),
+    );
+    if (decision) {
+      writeRateLimited(res, decision, message);
+      return undefined;
+    }
+    try {
+      return await fn();
+    } catch (error) {
+      await resetRateLimitKeys(rateLimitService, consumedKeys);
+      throw error;
+    }
+  };
+
+  read("/projects", async ({ actor }) => ({
+    projects: await projects.list(actor),
+  }));
+  mutate(
+    "post",
+    "/projects",
+    async ({ actor }, req, res) => {
+      const create = async () => ({
+        project: await projects.create(actor, req.body),
+      });
+      if (actor.isAdmin && config.managementProjectQuotaAdminExempt)
+        return create();
+      return withRateLimit(
+        res,
+        "project-create",
+        [
           [
-            {
-              key: `oidc:management:project-create:subject:${sha256(auth.actor.subjectId)}`,
-              max: config.managementProjectCreateRateLimitSubjectMax,
-            },
-            {
-              key: `oidc:management:project-create:ip:${auth.actor.sourceIp ?? "unknown"}`,
-              max: config.managementProjectCreateRateLimitIpMax,
-            },
+            `subject:${sha256(actor.subjectId)}`,
+            config.managementProjectCreateRateLimitSubjectMax,
           ],
-          config.managementProjectCreateRateLimitWindowSeconds,
-        );
-        if (decision) {
-          writeRateLimited(
-            response,
-            decision,
-            "project creation rate limit exceeded",
-          );
-          return;
-        }
-        try {
-          response
-            .status(201)
-            .json({ project: await projects.create(auth.actor, request.body) });
-        } catch (error) {
-          await resetRateLimitKeys(rateLimitService, consumedKeys);
-          throw error;
-        }
-        return;
-      }
-      response
-        .status(201)
-        .json({ project: await projects.create(auth.actor, request.body) });
-    });
-  });
-
-  router.get("/projects/:projectId", async (request, response, next) => {
-    await withActor(request, response, next, async (auth) => {
-      response.json({
-        project: await projects.get(
-          auth.actor,
-          routeParam(request, "projectId"),
-        ),
-      });
-    });
-  });
-
-  router.patch(
-    "/projects/:projectId",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        response.json({
-          project: await projects.update(
-            auth.actor,
-            routeParam(request, "projectId"),
-            request.body,
-          ),
-        });
-      });
+          [
+            `ip:${actor.sourceIp ?? "unknown"}`,
+            config.managementProjectCreateRateLimitIpMax,
+          ],
+        ],
+        config.managementProjectCreateRateLimitWindowSeconds,
+        "project creation rate limit exceeded",
+        create,
+      );
     },
+    { status: 201 },
   );
-
-  router.get(
-    "/projects/:projectId/members",
-    async (request, response, next) => {
-      await withActor(request, response, next, async (auth) => {
-        response.json({
-          members: await projects.members(
-            auth.actor,
-            routeParam(request, "projectId"),
-          ),
-        });
-      });
-    },
+  read(P, async ({ actor }, req) => ({
+    project: await projects.get(actor, pid(req)),
+  }));
+  mutate("patch", P, async ({ actor }, req) => ({
+    project: await projects.update(actor, pid(req), req.body),
+  }));
+  read(`${P}/members`, async ({ actor }, req) => ({
+    members: await projects.members(actor, pid(req)),
+  }));
+  mutate(
+    "post",
+    `${P}/members`,
+    async ({ actor }, req) => ({
+      project: await projects.addMember(actor, pid(req), req.body),
+    }),
+    { status: 201 },
   );
-
-  router.post(
-    "/projects/:projectId/members",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        response.status(201).json({
-          project: await projects.addMember(
-            auth.actor,
-            routeParam(request, "projectId"),
-            request.body,
-          ),
-        });
-      });
-    },
-  );
-
-  router.patch(
-    "/projects/:projectId/members/:subjectId",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        response.json({
-          project: await projects.updateMember(
-            auth.actor,
-            routeParam(request, "projectId"),
-            routeParam(request, "subjectId"),
-            request.body,
-          ),
-        });
-      });
-    },
-  );
-
-  router.delete(
-    "/projects/:projectId/members/:subjectId",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        response.json({
-          project: await projects.removeMember(
-            auth.actor,
-            routeParam(request, "projectId"),
-            routeParam(request, "subjectId"),
-            request.body,
-          ),
-        });
-      });
-    },
-  );
-
-  router.post(
-    "/projects/:projectId/ownership/transfer",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        response.json({
-          project: await projects.transfer(
-            auth.actor,
-            routeParam(request, "projectId"),
-            request.body,
-          ),
-        });
-      });
-    },
-  );
+  mutate("patch", `${P}/members/:subjectId`, async ({ actor }, req) => ({
+    project: await projects.updateMember(
+      actor,
+      pid(req),
+      routeParam(req, "subjectId"),
+      req.body,
+    ),
+  }));
+  mutate("delete", `${P}/members/:subjectId`, async ({ actor }, req) => ({
+    project: await projects.removeMember(
+      actor,
+      pid(req),
+      routeParam(req, "subjectId"),
+      req.body,
+    ),
+  }));
+  mutate("post", `${P}/ownership/transfer`, async ({ actor }, req) => ({
+    project: await projects.transfer(actor, pid(req), req.body),
+  }));
 
   if (scope.includeAuditLogs) {
-    router.get(
-      "/projects/:projectId/audit-logs",
-      async (request, response, next) => {
-        await withActor(request, response, next, async (auth) => {
-          const limit = Math.min(
-            100,
-            Math.max(1, Number(request.query["limit"] ?? 50) || 50),
-          );
-          const rawBeforeId = request.query["beforeId"];
-          const beforeId =
-            rawBeforeId === undefined ? undefined : Number(rawBeforeId);
-          if (
-            beforeId !== undefined &&
-            (!Number.isInteger(beforeId) || beforeId <= 0)
-          ) {
-            throw new ClientManagementError(
-              400,
-              "invalid_request",
-              "beforeId must be a positive integer",
-            );
-          }
-          response.json({
-            auditLogs: await projects.audits(
-              auth.actor,
-              routeParam(request, "projectId"),
-              limit,
-              beforeId,
-            ),
-          });
-        });
-      },
-    );
+    read(`${P}/audit-logs`, async ({ actor }, req) => {
+      const raw = req.query["beforeId"];
+      const beforeId = raw === undefined ? undefined : Number(raw);
+      if (
+        beforeId !== undefined &&
+        (!Number.isInteger(beforeId) || beforeId <= 0)
+      ) {
+        throw new ClientManagementError(
+          400,
+          "invalid_request",
+          "beforeId must be a positive integer",
+        );
+      }
+      return {
+        auditLogs: await projects.audits(
+          actor,
+          pid(req),
+          parseLimit(req),
+          beforeId,
+        ),
+      };
+    });
   }
 
-  router.get(
-    "/projects/:projectId/clients",
-    async (request, response, next) => {
-      await withActor(request, response, next, async (auth) => {
-        response.json({
-          clients: await clients.list(
-            auth.actor,
-            routeParam(request, "projectId"),
-          ),
-        });
-      });
-    },
-  );
-
-  router.post(
-    "/projects/:projectId/clients",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        const { decision, consumedKeys } = await enforceRateLimits(
-          rateLimitService,
+  read(`${P}/clients`, async ({ actor }, req) => ({
+    clients: await clients.list(actor, pid(req)),
+  }));
+  mutate(
+    "post",
+    `${P}/clients`,
+    ({ actor }, req, res) =>
+      withRateLimit(
+        res,
+        "client-create",
+        [
           [
-            {
-              key: `oidc:management:client-create:subject:${sha256(auth.actor.subjectId)}`,
-              max: config.managementClientCreateRateLimitSubjectMax,
-            },
-            {
-              key: `oidc:management:client-create:ip:${auth.actor.sourceIp ?? "unknown"}`,
-              max: config.managementClientCreateRateLimitIpMax,
-            },
+            `subject:${sha256(actor.subjectId)}`,
+            config.managementClientCreateRateLimitSubjectMax,
           ],
-          config.managementClientCreateRateLimitWindowSeconds,
-        );
-        if (decision) {
-          writeRateLimited(
-            response,
-            decision,
-            "client creation rate limit exceeded",
-          );
-          return;
-        }
-        try {
-          const result = await clients.create(
-            auth.actor,
-            routeParam(request, "projectId"),
-            request.body,
-          );
-          onClientsChanged();
-          response.status(201).json(result);
-        } catch (error) {
-          await resetRateLimitKeys(rateLimitService, consumedKeys);
-          throw error;
-        }
-      });
-    },
-  );
-
-  router.get(
-    "/projects/:projectId/clients/:clientId",
-    async (request, response, next) => {
-      await withActor(request, response, next, async (auth) => {
-        response.json({
-          client: await clients.get(
-            auth.actor,
-            routeParam(request, "projectId"),
-            routeParam(request, "clientId"),
-          ),
-        });
-      });
-    },
-  );
-
-  router.put(
-    "/projects/:projectId/clients/:clientId/revision",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        const client = await clients.saveRevision(
-          auth.actor,
-          routeParam(request, "projectId"),
-          routeParam(request, "clientId"),
-          request.body,
-        );
-        onClientsChanged();
-        response.json({ client });
-      });
-    },
-  );
-
-  router.patch(
-    "/projects/:projectId/clients/:clientId",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        const client = await clients.update(
-          auth.actor,
-          routeParam(request, "projectId"),
-          routeParam(request, "clientId"),
-          request.body,
-        );
-        response.json({ client });
-      });
-    },
-  );
-
-  router.post(
-    "/projects/:projectId/clients/:clientId/secrets/rotate",
-    jsonParser,
-    async (request, response, next) => {
-      await withMutation(request, response, next, async (auth) => {
-        const clientId = routeParam(request, "clientId");
-        const { decision, consumedKeys } = await enforceRateLimits(
-          rateLimitService,
           [
-            {
-              key: `oidc:management:secret-rotate:subject:${sha256(auth.actor.subjectId)}`,
-              max: config.clientSecretRotateRateLimitSubjectMax,
-            },
-            {
-              key: `oidc:management:secret-rotate:client:${sha256(clientId)}`,
-              max: config.clientSecretRotateRateLimitClientMax,
-            },
-            {
-              key: `oidc:management:secret-rotate:ip:${auth.actor.sourceIp ?? "unknown"}`,
-              max: config.clientSecretRotateRateLimitIpMax,
-            },
+            `ip:${actor.sourceIp ?? "unknown"}`,
+            config.managementClientCreateRateLimitIpMax,
           ],
-          config.clientSecretRotateRateLimitWindowSeconds,
-        );
-        if (decision) {
-          writeRateLimited(
-            response,
-            decision,
-            "secret rotation rate limit exceeded",
-          );
-          return;
-        }
-        try {
-          const result = await clients.rotateSecret(
-            auth.actor,
-            routeParam(request, "projectId"),
-            clientId,
-            request.body,
-          );
-          response.status(201).json(result);
-        } catch (error) {
-          await resetRateLimitKeys(rateLimitService, consumedKeys);
-          throw error;
-        }
-      });
+        ],
+        config.managementClientCreateRateLimitWindowSeconds,
+        "client creation rate limit exceeded",
+        () => clients.create(actor, pid(req), req.body),
+      ),
+    { status: 201, notifyClients: true },
+  );
+  read(C, async ({ actor }, req) => ({
+    client: await clients.get(actor, pid(req), cid(req)),
+  }));
+  mutate(
+    "put",
+    `${C}/revision`,
+    async ({ actor }, req) => ({
+      client: await clients.saveRevision(actor, pid(req), cid(req), req.body),
+    }),
+    {
+      notifyClients: true,
     },
+  );
+  mutate("patch", C, async ({ actor }, req) => ({
+    client: await clients.update(actor, pid(req), cid(req), req.body),
+  }));
+  mutate(
+    "post",
+    `${C}/secrets/rotate`,
+    ({ actor }, req, res) => {
+      const clientId = cid(req);
+      return withRateLimit(
+        res,
+        "secret-rotate",
+        [
+          [
+            `subject:${sha256(actor.subjectId)}`,
+            config.clientSecretRotateRateLimitSubjectMax,
+          ],
+          [
+            `client:${sha256(clientId)}`,
+            config.clientSecretRotateRateLimitClientMax,
+          ],
+          [
+            `ip:${actor.sourceIp ?? "unknown"}`,
+            config.clientSecretRotateRateLimitIpMax,
+          ],
+        ],
+        config.clientSecretRotateRateLimitWindowSeconds,
+        "secret rotation rate limit exceeded",
+        () => clients.rotateSecret(actor, pid(req), clientId, req.body),
+      );
+    },
+    { status: 201 },
   );
 
   if (scope.includeClientSafety) {
-    router.post(
-      "/projects/:projectId/clients/:clientId/secrets/:secretId/revoke",
-      jsonParser,
-      async (request, response, next) => {
-        await withMutation(request, response, next, async (auth) => {
-          const client = await clients.revokeSecret(
-            auth.actor,
-            routeParam(request, "projectId"),
-            routeParam(request, "clientId"),
-            routeParam(request, "secretId"),
-            request.body,
-          );
-          response.json({ client });
-        });
-      },
-    );
-
-    router.post(
-      "/projects/:projectId/clients/:clientId/authorizations/revoke",
-      jsonParser,
-      async (request, response, next) => {
-        await withMutation(request, response, next, async (auth) => {
-          const client = await clients.revokeAuthorizations(
-            auth.actor,
-            routeParam(request, "projectId"),
-            routeParam(request, "clientId"),
-            request.body,
-          );
-          response.json({ client });
-        });
-      },
-    );
-
-    router.post(
-      "/projects/:projectId/clients/:clientId/disable",
-      jsonParser,
-      async (request, response, next) => {
-        await withMutation(request, response, next, async (auth) => {
-          const client = await clients.disable(
-            auth.actor,
-            routeParam(request, "projectId"),
-            routeParam(request, "clientId"),
-            request.body,
-          );
-          onClientsChanged();
-          response.json({ client });
-        });
+    mutate("post", `${C}/secrets/:secretId/revoke`, async ({ actor }, req) => ({
+      client: await clients.revokeSecret(
+        actor,
+        pid(req),
+        cid(req),
+        routeParam(req, "secretId"),
+        req.body,
+      ),
+    }));
+    mutate("post", `${C}/authorizations/revoke`, async ({ actor }, req) => ({
+      client: await clients.revokeAuthorizations(
+        actor,
+        pid(req),
+        cid(req),
+        req.body,
+      ),
+    }));
+    mutate(
+      "post",
+      `${C}/disable`,
+      async ({ actor }, req) => ({
+        client: await clients.disable(actor, pid(req), cid(req), req.body),
+      }),
+      {
+        notifyClients: true,
       },
     );
   }
 
-  if (scope.includeSettings && emailSettings && requireAdmin) {
-    router.get("/settings/runtime-policy", async (request, response, next) => {
-      await withActor(request, response, next, async (auth) => {
-        requireAdmin(auth.actor);
-        response.json({ settings: await emailSettings.getView() });
-      });
-    });
-
-    router.get(
-      "/settings/runtime-policy/audit-logs",
-      async (request, response, next) => {
-        await withActor(request, response, next, async (auth) => {
-          requireAdmin(auth.actor);
-          const limit = Math.min(
-            100,
-            Math.max(1, Number(request.query["limit"] ?? 50) || 50),
+  if (scope.includeSettings && emailSettings) {
+    const S = "/settings/runtime-policy";
+    read(S, async () => ({ settings: await emailSettings.getView() }), true);
+    read(
+      `${S}/audit-logs`,
+      async (_auth, req) => ({
+        auditLogs: await emailSettings.listAuditLogs(parseLimit(req)),
+      }),
+      true,
+    );
+    mutate(
+      "put",
+      S,
+      async ({ actor }, req) => ({
+        settings: await emailSettings.update(req.body ?? {}, actor),
+      }),
+      { adminOnly: true },
+    );
+    mutate(
+      "post",
+      `${S}/email/test`,
+      async ({ actor }, req) => ({
+        settings: await emailSettings.sendTest(req.body ?? {}, actor),
+      }),
+      {
+        adminOnly: true,
+      },
+    );
+    mutate(
+      "post",
+      `${S}/restart`,
+      async (_auth, _req, res) => {
+        if (!onRestartRequested) {
+          throw new ClientManagementError(
+            503,
+            "restart_unavailable",
+            "service restart is not available in this deployment",
           );
-          response.json({
-            auditLogs: await emailSettings.listAuditLogs(limit),
-          });
-        });
+        }
+        res.status(202).json({ restarting: true });
+        res.once("finish", onRestartRequested);
       },
-    );
-
-    router.put(
-      "/settings/runtime-policy",
-      jsonParser,
-      async (request, response, next) => {
-        await withMutation(request, response, next, async (auth) => {
-          requireAdmin(auth.actor);
-          const settings = await emailSettings.update(
-            request.body ?? {},
-            auth.actor,
-          );
-          response.json({ settings });
-        });
-      },
-    );
-
-    router.post(
-      "/settings/runtime-policy/email/test",
-      jsonParser,
-      async (request, response, next) => {
-        await withMutation(request, response, next, async (auth) => {
-          requireAdmin(auth.actor);
-          const settings = await emailSettings.sendTest(
-            request.body ?? {},
-            auth.actor,
-          );
-          response.json({ settings });
-        });
-      },
-    );
-
-    router.post(
-      "/settings/runtime-policy/restart",
-      async (request, response, next) => {
-        await withMutation(request, response, next, async (auth) => {
-          requireAdmin(auth.actor);
-          if (!onRestartRequested) {
-            throw new ClientManagementError(
-              503,
-              "restart_unavailable",
-              "service restart is not available in this deployment",
-            );
-          }
-          response.status(202).json({ restarting: true });
-          response.once("finish", onRestartRequested);
-        });
-      },
-    );
-  }
-}
-
-function defaultRequireAdmin(actor: { isAdmin: boolean }) {
-  if (!actor.isAdmin) {
-    throw new ClientManagementError(
-      403,
-      "admin_required",
-      "administrator privilege required",
+      { adminOnly: true, parseJson: false },
     );
   }
 }

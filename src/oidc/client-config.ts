@@ -1,19 +1,18 @@
 import { readFile } from "node:fs/promises";
+import type { StaticConfig } from "../config.js";
+import {
+  SYSTEM_PROJECT_ID,
+  type ActiveOidcClientRecord,
+  type OidcClientAuditRecord,
+  type OidcClientRepository,
+} from "../persistence/contracts.js";
 import {
   DEFAULT_OIDC_SCOPES,
   OIDC_SCOPES,
   type OidcScope,
 } from "../shared/oidc-contracts.js";
-import type { StaticConfig } from "../config.js";
-import type {
-  ActiveOidcClientRecord,
-  OidcClientAuditRecord,
-  OidcClientRepository,
-} from "../persistence/contracts.js";
-import { SYSTEM_PROJECT_ID } from "../persistence/contracts.js";
 
 export type ManagedClientType = "web" | "spa";
-
 export type ManagedClientConfiguration = {
   clientType: ManagedClientType;
   displayName: string;
@@ -34,35 +33,34 @@ export class ClientValidationError extends Error {
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+const SUPPORTED_SCOPES = new Set<string>(OIDC_SCOPES);
+const REVISION_FIELDS = [
+  "redirectUris",
+  "postLogoutRedirectUris",
+  "scopeWhitelist",
+];
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+function fail(message: string, field?: string): never {
+  throw new ClientValidationError(message, field);
+}
+function invalid(label: string, detail: string, field?: string): never {
+  fail(`${label}: ${detail}`, field);
 }
 
 function parseString(
   value: unknown,
   key: string,
   label: string,
-  options?: { optional?: boolean; max?: number },
+  opts?: { optional?: boolean; max?: number },
 ) {
-  if (value === undefined && options?.optional) {
-    return "";
-  }
-  if (typeof value !== "string") {
-    throw new ClientValidationError(`${label}: ${key} must be a string`, key);
-  }
+  if (value === undefined && opts?.optional) return "";
+  if (typeof value !== "string") invalid(label, `${key} must be a string`, key);
   const normalized = value.trim();
-  if (!normalized && !options?.optional) {
-    throw new ClientValidationError(
-      `${label}: ${key} must be a non-empty string`,
-      key,
-    );
-  }
-  if (options?.max && normalized.length > options.max) {
-    throw new ClientValidationError(
-      `${label}: ${key} must be at most ${options.max} characters`,
-      key,
-    );
-  }
+  if (!normalized && !opts?.optional)
+    invalid(label, `${key} must be a non-empty string`, key);
+  if (opts?.max && normalized.length > opts.max)
+    invalid(label, `${key} must be at most ${opts.max} characters`, key);
   return normalized;
 }
 
@@ -70,39 +68,24 @@ function parseStringArray(
   value: unknown,
   key: string,
   label: string,
-  options: { required: boolean; defaultValue?: string[] },
+  opts: { required: boolean; defaultValue?: string[] },
 ) {
-  if (value === undefined && options.defaultValue) {
-    return [...options.defaultValue];
-  }
-  if (!Array.isArray(value)) {
-    throw new ClientValidationError(
-      `${label}: ${key} must be an array of strings`,
-      key,
-    );
-  }
-  const parsed = value.map((entry, index) => {
-    if (typeof entry !== "string" || !entry.trim()) {
-      throw new ClientValidationError(
-        `${label}: ${key}[${index}] must be a non-empty string`,
-        key,
-      );
-    }
-    return entry.trim();
-  });
-  const unique = [...new Set(parsed)];
-  if (unique.length === 0 && options.required) {
-    throw new ClientValidationError(
-      `${label}: ${key} must contain at least one item`,
-      key,
-    );
-  }
-  if (unique.length > 20) {
-    throw new ClientValidationError(
-      `${label}: ${key} must contain at most 20 items`,
-      key,
-    );
-  }
+  if (value === undefined && opts.defaultValue) return [...opts.defaultValue];
+  if (!Array.isArray(value))
+    invalid(label, `${key} must be an array of strings`, key);
+  const unique = [
+    ...new Set(
+      value.map((entry, i) => {
+        if (typeof entry !== "string" || !entry.trim())
+          invalid(label, `${key}[${i}] must be a non-empty string`, key);
+        return entry.trim();
+      }),
+    ),
+  ];
+  if (!unique.length && opts.required)
+    invalid(label, `${key} must contain at least one item`, key);
+  if (unique.length > 20)
+    invalid(label, `${key} must contain at most 20 items`, key);
   return unique;
 }
 
@@ -112,47 +95,43 @@ function validateUri(
   appEnv: string,
   label: string,
 ) {
-  if (value.includes("*")) {
-    throw new ClientValidationError(
-      `${label}: ${key} must not contain wildcards`,
-      key,
-    );
-  }
+  if (value.includes("*"))
+    invalid(label, `${key} must not contain wildcards`, key);
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch {
-    throw new ClientValidationError(
-      `${label}: ${key} must be an absolute URL`,
-      key,
-    );
+    invalid(label, `${key} must be an absolute URL`, key);
   }
-  if (parsed.hash) {
-    throw new ClientValidationError(
-      `${label}: ${key} must not contain a fragment`,
-      key,
-    );
-  }
-  if (parsed.username || parsed.password) {
-    throw new ClientValidationError(
-      `${label}: ${key} must not contain credentials`,
-      key,
-    );
-  }
-  if (parsed.protocol === "https:") {
-    return;
-  }
+  if (parsed.hash) invalid(label, `${key} must not contain a fragment`, key);
+  if (parsed.username || parsed.password)
+    invalid(label, `${key} must not contain credentials`, key);
+  if (parsed.protocol === "https:") return;
   const loopback =
     parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  if (appEnv === "test" && parsed.protocol === "http:" && loopback) {
-    return;
-  }
-  throw new ClientValidationError(
+  if (appEnv === "test" && parsed.protocol === "http:" && loopback) return;
+  invalid(
+    label,
     appEnv === "test"
-      ? `${label}: ${key} must use https:// or loopback http://localhost|127.0.0.1 in test`
-      : `${label}: ${key} must use https:// when APP_ENV is not test`,
+      ? `${key} must use https:// or loopback http://localhost|127.0.0.1 in test`
+      : `${key} must use https:// when APP_ENV is not test`,
     key,
   );
+}
+
+function parseUriArray(
+  value: unknown,
+  key: string,
+  appEnv: string,
+  label: string,
+  required: boolean,
+) {
+  const uris = parseStringArray(value, key, label, {
+    required,
+    ...(required ? {} : { defaultValue: [] }),
+  });
+  for (const uri of uris) validateUri(uri, key, appEnv, label);
+  return uris;
 }
 
 function parseScopes(value: unknown, label: string): OidcScope[] {
@@ -160,22 +139,25 @@ function parseScopes(value: unknown, label: string): OidcScope[] {
     required: true,
     defaultValue: [...DEFAULT_OIDC_SCOPES],
   });
-  const supported = new Set<string>(OIDC_SCOPES);
-  for (const scope of scopes) {
-    if (!supported.has(scope)) {
-      throw new ClientValidationError(
-        `${label}: unsupported scope ${scope}`,
-        "scopeWhitelist",
-      );
-    }
-  }
-  if (!scopes.includes("openid")) {
-    throw new ClientValidationError(
-      `${label}: scopeWhitelist must include openid`,
-      "scopeWhitelist",
-    );
-  }
+  const bad = scopes.find((s) => !SUPPORTED_SCOPES.has(s));
+  if (bad) invalid(label, `unsupported scope ${bad}`, "scopeWhitelist");
+  if (!scopes.includes("openid"))
+    invalid(label, "scopeWhitelist must include openid", "scopeWhitelist");
   return scopes as OidcScope[];
+}
+
+// PKCE 默认开启。SPA(公开客户端)必须开启,不允许关闭(RFC 9700)。
+function parseRequirePkce(
+  value: unknown,
+  clientType: ManagedClientType,
+  label: string,
+): boolean {
+  if (value === undefined) return true;
+  if (typeof value !== "boolean")
+    invalid(label, "requirePkce must be a boolean", "requirePkce");
+  if (clientType === "spa" && !value)
+    invalid(label, "SPA clients must keep PKCE enabled", "requirePkce");
+  return value;
 }
 
 export function validateManagedClientConfiguration(
@@ -183,40 +165,29 @@ export function validateManagedClientConfiguration(
   appEnv: string,
   label = "oidc client",
 ): ManagedClientConfiguration {
-  if (!isObject(raw)) {
-    throw new ClientValidationError(`${label} must be an object`);
-  }
+  if (!isObject(raw)) fail(`${label} must be an object`);
   const clientType = raw["clientType"];
-  if (clientType !== "web" && clientType !== "spa") {
-    throw new ClientValidationError(
-      `${label}: clientType must be web or spa`,
-      "clientType",
-    );
-  }
-  const redirectUris = parseStringArray(
+  if (clientType !== "web" && clientType !== "spa")
+    invalid(label, "clientType must be web or spa", "clientType");
+  const redirectUris = parseUriArray(
     raw["redirectUris"],
     "redirectUris",
+    appEnv,
     label,
-    {
-      required: true,
-    },
+    true,
   );
-  const postLogoutRedirectUris = parseStringArray(
+  const postLogoutRedirectUris = parseUriArray(
     raw["postLogoutRedirectUris"],
     "postLogoutRedirectUris",
+    appEnv,
     label,
-    { required: false, defaultValue: [] },
+    false,
   );
-  for (const uri of redirectUris) {
-    validateUri(uri, "redirectUris", appEnv, label);
-  }
-  for (const uri of postLogoutRedirectUris) {
-    validateUri(uri, "postLogoutRedirectUris", appEnv, label);
-  }
   const scopeWhitelist = parseScopes(raw["scopeWhitelist"], label);
   if (clientType === "spa" && scopeWhitelist.includes("offline_access")) {
-    throw new ClientValidationError(
-      `${label}: SPA clients cannot request offline_access in this release`,
+    invalid(
+      label,
+      "SPA clients cannot request offline_access in this release",
       "scopeWhitelist",
     );
   }
@@ -236,46 +207,18 @@ export function validateManagedClientConfiguration(
   };
 }
 
-// PKCE 默认开启。SPA(公开客户端)必须开启,不允许关闭(RFC 9700)。
-// 仅 Web(保密客户端)可显式关闭。
-function parseRequirePkce(
-  value: unknown,
-  clientType: ManagedClientType,
-  label: string,
-): boolean {
-  if (value === undefined) {
-    return true;
-  }
-  if (typeof value !== "boolean") {
-    throw new ClientValidationError(
-      `${label}: requirePkce must be a boolean`,
-      "requirePkce",
-    );
-  }
-  if (clientType === "spa" && value === false) {
-    throw new ClientValidationError(
-      `${label}: SPA clients must keep PKCE enabled`,
-      "requirePkce",
-    );
-  }
-  return value;
-}
-
-export function configurationToProtocolFields(
-  configuration: ManagedClientConfiguration,
-) {
-  const confidential = configuration.clientType === "web";
+export function configurationToProtocolFields(cfg: ManagedClientConfiguration) {
+  const web = cfg.clientType === "web";
   return {
     applicationType: "web" as const,
-    tokenEndpointAuthMethod: confidential
+    tokenEndpointAuthMethod: web
       ? ("client_secret_basic" as const)
       : ("none" as const),
-    grantTypes: confidential
+    grantTypes: web
       ? ["authorization_code", "refresh_token"]
       : ["authorization_code"],
     responseTypes: ["code"],
-    requirePkce:
-      configuration.clientType === "spa" ? true : configuration.requirePkce,
+    requirePkce: web ? cfg.requirePkce : true,
     allowRefreshTokenForPublicClient: false,
     autoConsent: false,
   };
@@ -286,38 +229,28 @@ function parseBootstrapClient(
   appEnv: string,
   seen: Set<string>,
 ): ActiveOidcClientRecord {
-  if (!isObject(raw)) {
-    throw new ClientValidationError("each oidc client item must be an object");
-  }
+  if (!isObject(raw)) fail("each oidc client item must be an object");
   const clientId = parseString(
     raw["clientId"],
     "clientId",
     "oidc client <unknown>",
     { max: 200 },
   );
-  if (seen.has(clientId)) {
-    throw new ClientValidationError(
-      `duplicate oidc client clientId: ${clientId}`,
-      "clientId",
-    );
-  }
+  if (seen.has(clientId))
+    fail(`duplicate oidc client clientId: ${clientId}`, "clientId");
   seen.add(clientId);
+  const label = `oidc client ${clientId}`;
   if (
     raw["applicationType"] !== undefined &&
     raw["applicationType"] !== "web"
   ) {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: only web applicationType is supported`,
-    );
+    invalid(label, "only web applicationType is supported");
   }
   const tokenMethod = raw["tokenEndpointAuthMethod"] ?? "client_secret_basic";
-  if (tokenMethod !== "client_secret_basic" && tokenMethod !== "none") {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: invalid tokenEndpointAuthMethod`,
-    );
-  }
+  if (tokenMethod !== "client_secret_basic" && tokenMethod !== "none")
+    invalid(label, "invalid tokenEndpointAuthMethod");
   const clientType: ManagedClientType = tokenMethod === "none" ? "spa" : "web";
-  const configuration = validateManagedClientConfiguration(
+  const cfg = validateManagedClientConfiguration(
     {
       clientType,
       displayName: raw["displayName"] ?? clientId,
@@ -328,29 +261,28 @@ function parseBootstrapClient(
       requirePkce: raw["requirePkce"],
     },
     appEnv,
-    `oidc client ${clientId}`,
+    label,
   );
   const digest = raw["clientSecretDigest"];
   if (
     clientType === "web" &&
     (typeof digest !== "string" || !digest.startsWith("scrypt$"))
   ) {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: clientSecretDigest is required and must use scrypt digest format`,
+    invalid(
+      label,
+      "clientSecretDigest is required and must use scrypt digest format",
     );
   }
-  if (clientType === "spa" && digest !== undefined) {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: clientSecretDigest must be omitted for SPA clients`,
-    );
-  }
-  const protocol = configurationToProtocolFields(configuration);
+  if (clientType === "spa" && digest !== undefined)
+    invalid(label, "clientSecretDigest must be omitted for SPA clients");
+  const protocol = configurationToProtocolFields(cfg);
   if (
     raw["grantTypes"] !== undefined &&
     JSON.stringify(raw["grantTypes"]) !== JSON.stringify(protocol.grantTypes)
   ) {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: grantTypes must be ${protocol.grantTypes.join(", ")}`,
+    invalid(
+      label,
+      `grantTypes must be ${protocol.grantTypes.join(", ")}`,
       "grantTypes",
     );
   }
@@ -358,46 +290,44 @@ function parseBootstrapClient(
     raw["responseTypes"] !== undefined &&
     JSON.stringify(raw["responseTypes"]) !== JSON.stringify(["code"])
   ) {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: responseTypes must be code`,
-      "responseTypes",
-    );
+    invalid(label, "responseTypes must be code", "responseTypes");
   }
   if (raw["allowRefreshTokenForPublicClient"] === true) {
-    throw new ClientValidationError(
-      `oidc client ${clientId}: public client refresh tokens are not supported`,
+    invalid(
+      label,
+      "public client refresh tokens are not supported",
       "allowRefreshTokenForPublicClient",
     );
   }
   const now = new Date().toISOString();
-  const revision = {
-    revisionId: 0,
-    clientId,
-    revisionNumber: 1,
-    status: "approved" as const,
-    redirectUris: configuration.redirectUris,
-    postLogoutRedirectUris: configuration.postLogoutRedirectUris,
-    scopeWhitelist: configuration.scopeWhitelist,
-    createdAt: now,
-    updatedAt: now,
-    version: 1,
+  const revFields = {
+    redirectUris: cfg.redirectUris,
+    postLogoutRedirectUris: cfg.postLogoutRedirectUris,
+    scopeWhitelist: cfg.scopeWhitelist,
   };
   return {
     clientId,
     projectId: SYSTEM_PROJECT_ID,
     clientSecretDigests: typeof digest === "string" ? [digest] : [],
-    displayName: configuration.displayName,
-    description: configuration.description,
+    displayName: cfg.displayName,
+    description: cfg.description,
     createdBySubjectId: null,
     clientType,
     lifecycleStatus: "active",
     activeRevisionId: 0,
     authorizationGeneration: 1,
-    activeRevision: revision,
+    activeRevision: {
+      revisionId: 0,
+      clientId,
+      revisionNumber: 1,
+      status: "approved",
+      ...revFields,
+      createdAt: now,
+      updatedAt: now,
+      version: 1,
+    },
     ...protocol,
-    redirectUris: configuration.redirectUris,
-    postLogoutRedirectUris: configuration.postLogoutRedirectUris,
-    scopeWhitelist: configuration.scopeWhitelist,
+    ...revFields,
     autoConsent: raw["autoConsent"] === true,
     createdAt: now,
     updatedAt: now,
@@ -412,9 +342,7 @@ export async function loadOidcClientsFromConfig(
   try {
     rawText = await readFile(config.oidcClientsConfigPath, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return [];
-    }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw new Error(
       `failed to read OIDC clients config (${config.oidcClientsConfigPath}): ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -442,50 +370,38 @@ export async function initializeOidcClientsFromConfig(
   store: OidcClientRepository,
   config: Pick<StaticConfig, "appEnv" | "oidcClientsConfigPath">,
 ) {
-  if ((await store.countOidcClients()) > 0) {
+  if ((await store.countOidcClients()) > 0)
     return { imported: false, count: 0 };
-  }
   const clients = await loadOidcClientsFromConfig(config);
-  if (clients.length === 0) {
-    return { imported: false, count: 0 };
-  }
+  if (!clients.length) return { imported: false, count: 0 };
   const now = new Date().toISOString();
-  const audits: OidcClientAuditRecord[] = clients.flatMap((client) => [
-    {
+  const audits: OidcClientAuditRecord[] = clients.flatMap(({ clientId }) => {
+    const base = {
       projectId: SYSTEM_PROJECT_ID,
-      clientId: client.clientId,
+      clientId,
       actorSubjectId: null,
-      action: "client.initialized",
-      changedFields: [],
-      newClientStatus: "active",
       createdAt: now,
-    },
-    {
-      projectId: SYSTEM_PROJECT_ID,
-      clientId: client.clientId,
-      actorSubjectId: null,
-      action: "revision.created",
-      changedFields: [
-        "redirectUris",
-        "postLogoutRedirectUris",
-        "scopeWhitelist",
-      ],
-      newRevisionStatus: "approved",
-      createdAt: now,
-    },
-    {
-      projectId: SYSTEM_PROJECT_ID,
-      clientId: client.clientId,
-      actorSubjectId: null,
-      action: "revision.activated",
-      changedFields: [
-        "redirectUris",
-        "postLogoutRedirectUris",
-        "scopeWhitelist",
-      ],
-      newClientStatus: "active",
-      createdAt: now,
-    },
-  ]);
+    };
+    return [
+      {
+        ...base,
+        action: "client.initialized" as const,
+        changedFields: [],
+        newClientStatus: "active" as const,
+      },
+      {
+        ...base,
+        action: "revision.created" as const,
+        changedFields: REVISION_FIELDS,
+        newRevisionStatus: "approved" as const,
+      },
+      {
+        ...base,
+        action: "revision.activated" as const,
+        changedFields: REVISION_FIELDS,
+        newClientStatus: "active" as const,
+      },
+    ];
+  });
   return store.initializeOidcClientsIfEmpty(clients, audits);
 }

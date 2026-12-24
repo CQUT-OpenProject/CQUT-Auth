@@ -1,51 +1,48 @@
-import express from "express";
-import type { NextFunction, Request, Response, Router } from "express";
+import express, { type Response, type Router } from "express";
 import type { StaticConfig } from "../config.js";
 import type {
   AuthenticatedPrincipal,
   InteractiveAuthenticatorService,
 } from "../identity/index.js";
-import { ClientManagementError } from "../management/management-error.js";
-import type { PersistenceModules } from "../persistence/persistence.js";
-import { RateLimitService } from "../persistence/rate-limit.service.js";
-import { resolveTrustedExpressRequestIp } from "../request-ip.js";
-import { ManagementSessionService } from "../management/management-session.service.js";
-import type { RuntimePolicyModule } from "../runtime-policy.js";
 import {
-  clearManagementSessionCookie,
   clearManagementNonceCookie,
-  rotateManagementNonceCookie,
+  clearManagementSessionCookie,
   ensureManagementNonce,
   issueManagementCsrf,
   readManagementNonce,
   readManagementSessionToken,
+  rotateManagementNonceCookie,
   setManagementSessionCookie,
   validateManagementCsrf,
 } from "../management/management-security.js";
+import { RateLimitService } from "../persistence/rate-limit.service.js";
+import { resolveTrustedExpressRequestIp } from "../request-ip.js";
+import type { RuntimePolicyModule } from "../runtime-policy.js";
+import { performInteractiveLogin } from "./management-login.js";
 import { registerManagementOperations } from "./management-operations.js";
 import {
-  handleInteractiveLoginOuterError,
-  performInteractiveLogin,
-} from "./management-login.js";
-import { createManagementDomainServices } from "./management-services.js";
-import {
-  handleManagementError,
+  authUserPayload,
+  createActorGuard,
+  createManagementDomainServices,
   jsonBodyErrorHandler,
-  type ManagementAuth,
+  type ManagementPersistence,
+  type ManagementRouteGuard,
 } from "./management-shared.js";
 
-type ManagementRouterServices = {
-  interactiveAuthenticator: InteractiveAuthenticatorService;
-  runtimePolicy: RuntimePolicyModule;
-};
+function writeCsrfFailure(response: Response) {
+  response.status(400).json({
+    error: "invalid_request",
+    error_description: "CSRF validation failed",
+  });
+}
 
 export function createManagementRouter(
   config: StaticConfig,
-  services: ManagementRouterServices,
-  persistence: Pick<
-    PersistenceModules,
-    "identity" | "projects" | "clients" | "sessions" | "runtime"
-  >,
+  services: {
+    interactiveAuthenticator: InteractiveAuthenticatorService;
+    runtimePolicy: RuntimePolicyModule;
+  },
+  persistence: ManagementPersistence,
   rateLimitService: RateLimitService,
   onClientsChanged: () => void,
   onRestartRequested?: () => void,
@@ -54,20 +51,43 @@ export function createManagementRouter(
   const jsonParser = express.json({ limit: "64kb", strict: true });
   const { sessions, projects, clients, adminIds } =
     createManagementDomainServices(config, persistence);
-  const emailSettings = services.runtimePolicy;
 
-  function requireAdmin(actor: { isAdmin: boolean }) {
-    if (!actor.isAdmin) {
-      throw new ClientManagementError(
-        403,
-        "access_denied",
-        "administrator access is required",
-      );
-    }
-  }
+  const contextPayload = (
+    principal: AuthenticatedPrincipal,
+    isAdmin: boolean,
+    token: string,
+  ) => ({
+    authenticated: true,
+    csrfToken: issueManagementCsrf(config, token),
+    ...authUserPayload(config, principal, isAdmin),
+  });
 
-  router.use((_request, response, next) => {
-    response.setHeader("Cache-Control", "no-store");
+  const withActor = createActorGuard(async (request) => {
+    const token = readManagementSessionToken(request, config);
+    const principal = await sessions.authenticate(token);
+    if (!principal || !token) return null;
+    return {
+      token,
+      principal,
+      actor: {
+        subjectId: principal.subjectId,
+        isAdmin: adminIds.has(principal.subjectId),
+        sourceIp: resolveTrustedExpressRequestIp(config, request),
+      },
+    };
+  }, "management login is required");
+
+  const withMutation: ManagementRouteGuard = (req, res, next, handler) =>
+    withActor(req, res, next, async (auth) => {
+      if (!validateManagementCsrf(req, config, auth.token)) {
+        writeCsrfFailure(res);
+        return;
+      }
+      await handler(auth);
+    });
+
+  router.use((_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
     next();
   });
 
@@ -84,12 +104,7 @@ export function createManagementRouter(
         return;
       }
       response.json(
-        contextPayload(
-          config,
-          principal,
-          adminIds.has(principal.subjectId),
-          token,
-        ),
+        contextPayload(principal, adminIds.has(principal.subjectId), token),
       );
     } catch (error) {
       next(error);
@@ -100,10 +115,7 @@ export function createManagementRouter(
     try {
       const nonce = readManagementNonce(request, config);
       if (!nonce || !validateManagementCsrf(request, config, nonce)) {
-        response.status(400).json({
-          error: "invalid_request",
-          error_description: "CSRF validation failed",
-        });
+        writeCsrfFailure(response);
         return;
       }
       await performInteractiveLogin(
@@ -121,7 +133,6 @@ export function createManagementRouter(
           setManagementSessionCookie(response, config, session.token);
           response.json(
             contextPayload(
-              config,
               principal,
               adminIds.has(principal.subjectId),
               session.token,
@@ -130,34 +141,17 @@ export function createManagementRouter(
         },
       );
     } catch (error) {
-      handleInteractiveLoginOuterError(error, response, next);
+      next(error);
     }
   });
 
   router.post("/auth/logout", async (request, response, next) => {
-    try {
-      const auth = await requireAuthentication(
-        request,
-        response,
-        config,
-        sessions,
-        adminIds,
-      );
-      if (!auth) return;
-      if (!validateManagementCsrf(request, config, auth.token)) {
-        response.status(400).json({
-          error: "invalid_request",
-          error_description: "CSRF validation failed",
-        });
-        return;
-      }
+    await withMutation(request, response, next, async (auth) => {
       await sessions.revoke(auth.token);
       clearManagementSessionCookie(response, config);
       clearManagementNonceCookie(response, config);
       response.status(204).end();
-    } catch (error) {
-      next(error);
-    }
+    });
   });
 
   registerManagementOperations({
@@ -175,100 +169,10 @@ export function createManagementRouter(
       includeClientSafety: true,
       includeSettings: true,
     },
-    emailSettings,
-    ...(onRestartRequested ? { onRestartRequested } : {}),
-    requireAdmin,
+    emailSettings: services.runtimePolicy,
+    onRestartRequested,
   });
 
   router.use(jsonBodyErrorHandler);
-
-  async function withActor(
-    request: Request,
-    response: Response,
-    next: NextFunction,
-    handler: (auth: ManagementAuth) => Promise<void>,
-  ) {
-    try {
-      const auth = await requireAuthentication(
-        request,
-        response,
-        config,
-        sessions,
-        adminIds,
-      );
-      if (!auth) return;
-      await handler(auth);
-    } catch (error) {
-      handleManagementError(error, response, next);
-    }
-  }
-
-  async function withMutation(
-    request: Request,
-    response: Response,
-    next: NextFunction,
-    handler: (auth: ManagementAuth) => Promise<void>,
-  ) {
-    await withActor(request, response, next, async (auth) => {
-      if (!validateManagementCsrf(request, config, auth.token)) {
-        response.status(400).json({
-          error: "invalid_request",
-          error_description: "CSRF validation failed",
-        });
-        return;
-      }
-      await handler(auth);
-    });
-  }
-
   return router;
-}
-
-async function requireAuthentication(
-  request: Request,
-  response: Response,
-  config: StaticConfig,
-  sessions: ManagementSessionService,
-  adminIds: Set<string>,
-): Promise<ManagementAuth | null> {
-  const token = readManagementSessionToken(request, config);
-  const principal = await sessions.authenticate(token);
-  if (!principal || !token) {
-    response.status(401).json({
-      error: "login_required",
-      error_description: "management login is required",
-    });
-    return null;
-  }
-  return {
-    token,
-    principal,
-    actor: {
-      subjectId: principal.subjectId,
-      isAdmin: adminIds.has(principal.subjectId),
-      sourceIp: resolveTrustedExpressRequestIp(config, request),
-    },
-  };
-}
-
-function contextPayload(
-  config: StaticConfig,
-  principal: AuthenticatedPrincipal,
-  isAdmin: boolean,
-  token: string,
-) {
-  return {
-    authenticated: true,
-    csrfToken: issueManagementCsrf(config, token),
-    user: {
-      subjectId: principal.subjectId,
-      preferredUsername: principal.preferredUsername,
-      displayName: principal.displayName ?? principal.preferredUsername,
-      isAdmin,
-    },
-    clientSecretPolicy: {
-      defaultGraceSeconds: config.clientSecretDefaultGraceSeconds,
-      maxGraceSeconds: config.clientSecretMaxGraceSeconds,
-    },
-  };
 }

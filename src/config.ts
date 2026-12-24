@@ -1,4 +1,55 @@
-export type StaticConfig = {
+export const DEFAULT_POLICY_VALUES = {
+  csrfTokenTtlSeconds: 600,
+  sessionTtlSeconds: 60 * 60 * 8,
+  sessionIdleTtlSeconds: 60 * 60 * 2,
+  interactionTtlSeconds: 60 * 15,
+  authorizationCodeTtlSeconds: 60,
+  accessTokenTtlSeconds: 60 * 5,
+  idTokenTtlSeconds: 60 * 5,
+  // The Grant anchors consent and outlives individual refresh tokens; under
+  // refresh-token rotation it defaults to (and is enforced >=) the refresh TTL.
+  refreshTokenTtlSeconds: 60 * 60 * 24 * 30,
+  grantTtlSeconds: 60 * 60 * 24 * 90,
+  emailVerifyCodeTtlSeconds: 600,
+  emailVerifyResendCooldownSeconds: 60,
+  emailVerifyMaxAttempts: 5,
+  emailVerifyRateLimitSubjectMax: 4,
+  emailVerifyRateLimitSubjectWindowSeconds: 600,
+  emailVerifyRateLimitEmailMax: 2,
+  emailVerifyRateLimitEmailWindowSeconds: 600,
+  emailVerifyRateLimitDomainMax: 12,
+  emailVerifyRateLimitDomainWindowSeconds: 600,
+  emailVerifyRateLimitIpMax: 12,
+  emailVerifyRateLimitIpWindowSeconds: 600,
+  loginRateLimitMax: 10,
+  loginRateLimitWindowSeconds: 60,
+  loginFailureLimit: 5,
+  loginFailureWindowSeconds: 60 * 5,
+  tokenRateLimitMax: 20,
+  tokenRateLimitWindowSeconds: 60,
+  managementProjectMaxActivePerSubject: 5,
+  managementProjectCreateRateLimitSubjectMax: 3,
+  managementProjectCreateRateLimitIpMax: 10,
+  managementProjectCreateRateLimitWindowSeconds: 3600,
+  managementProjectQuotaAdminExempt: true,
+  managementClientMaxPerProject: 10,
+  managementClientMaxPerSubject: 30,
+  managementClientCreateRateLimitSubjectMax: 5,
+  managementClientCreateRateLimitIpMax: 20,
+  managementClientCreateRateLimitWindowSeconds: 3600,
+  managementClientQuotaAdminExempt: true,
+  clientSecretDefaultGraceSeconds: 86_400,
+  clientSecretMaxGraceSeconds: 604_800,
+  clientSecretRotateRateLimitSubjectMax: 10,
+  clientSecretRotateRateLimitClientMax: 5,
+  clientSecretRotateRateLimitIpMax: 20,
+  clientSecretRotateRateLimitWindowSeconds: 3600,
+  clientSecretRotateMinimumIntervalSeconds: 60,
+};
+
+export type PolicyValues = typeof DEFAULT_POLICY_VALUES;
+
+export type StaticConfig = PolicyValues & {
   port: number;
   appEnv: string;
   isProduction: boolean;
@@ -8,17 +59,6 @@ export type StaticConfig = {
   schoolCode: string;
   authProvider: string;
   emailVerificationEnabled: boolean;
-  emailVerifyCodeTtlSeconds: number;
-  emailVerifyResendCooldownSeconds: number;
-  emailVerifyMaxAttempts: number;
-  emailVerifyRateLimitSubjectMax: number;
-  emailVerifyRateLimitSubjectWindowSeconds: number;
-  emailVerifyRateLimitEmailMax: number;
-  emailVerifyRateLimitEmailWindowSeconds: number;
-  emailVerifyRateLimitDomainMax: number;
-  emailVerifyRateLimitDomainWindowSeconds: number;
-  emailVerifyRateLimitIpMax: number;
-  emailVerifyRateLimitIpWindowSeconds: number;
   providerTimeoutMs: number;
   providerTotalTimeoutMs: number;
   cqutUisBaseUrl: string;
@@ -32,41 +72,8 @@ export type StaticConfig = {
   artifactEncryptionSecret: string;
   cookieSecure: boolean;
   csrfSigningSecret: string;
-  csrfTokenTtlSeconds: number;
-  sessionTtlSeconds: number;
-  sessionIdleTtlSeconds: number;
-  interactionTtlSeconds: number;
-  authorizationCodeTtlSeconds: number;
-  accessTokenTtlSeconds: number;
-  idTokenTtlSeconds: number;
-  refreshTokenTtlSeconds: number;
-  grantTtlSeconds: number;
   artifactCleanupCron: string;
   artifactCleanupBatchSize: number;
-  loginRateLimitMax: number;
-  loginRateLimitWindowSeconds: number;
-  loginFailureLimit: number;
-  loginFailureWindowSeconds: number;
-  tokenRateLimitMax: number;
-  tokenRateLimitWindowSeconds: number;
-  managementProjectMaxActivePerSubject: number;
-  managementProjectCreateRateLimitSubjectMax: number;
-  managementProjectCreateRateLimitIpMax: number;
-  managementProjectCreateRateLimitWindowSeconds: number;
-  managementProjectQuotaAdminExempt: boolean;
-  managementClientMaxPerProject: number;
-  managementClientMaxPerSubject: number;
-  managementClientCreateRateLimitSubjectMax: number;
-  managementClientCreateRateLimitIpMax: number;
-  managementClientCreateRateLimitWindowSeconds: number;
-  managementClientQuotaAdminExempt: boolean;
-  clientSecretDefaultGraceSeconds: number;
-  clientSecretMaxGraceSeconds: number;
-  clientSecretRotateRateLimitSubjectMax: number;
-  clientSecretRotateRateLimitClientMax: number;
-  clientSecretRotateRateLimitIpMax: number;
-  clientSecretRotateRateLimitWindowSeconds: number;
-  clientSecretRotateMinimumIntervalSeconds: number;
   rateLimitFailClosed: boolean;
   rateLimitMemoryMaxKeys: number;
   rateLimitMemoryCleanupIntervalSeconds: number;
@@ -83,28 +90,20 @@ export type StaticConfig = {
   smallDeployment: boolean;
 };
 
-function requireSecret(
-  env: NodeJS.ProcessEnv,
-  key: string,
-  allowDefaultForTest = false,
-): string {
-  const value = env[key];
-  if (value) {
-    return value;
-  }
-  if (allowDefaultForTest) {
-    return `test-${key.toLowerCase()}`;
-  }
-  throw new Error(`${key} is required`);
+const DEFAULT_TRUSTED_PROXY_CIDRS =
+  "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
+
+function assertConfig(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
 }
-function parseCsv(value: string | undefined): string[] {
-  return value
+
+const parseCsv = (value: string | undefined) =>
+  value
     ? value
         .split(",")
-        .map((entry) => entry.trim())
+        .map((s) => s.trim())
         .filter(Boolean)
     : [];
-}
 
 function parseCorsOrigins(
   value: string | undefined,
@@ -119,44 +118,16 @@ function parseCorsOrigins(
     } catch {
       throw new Error(`${key} must contain valid HTTP origins`);
     }
-    if (
-      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-      parsed.origin !== origin ||
-      parsed.username ||
-      parsed.password ||
-      (isProduction && parsed.protocol !== "https:")
-    ) {
-      throw new Error(`${key} must contain valid HTTP origins`);
-    }
-  }
-  return origins;
-}
-
-function assertStrongEncryptionSecret(
-  secret: string,
-  key: string,
-  appEnv: string,
-) {
-  if (appEnv === "test") {
-    return;
-  }
-  if (secret.length < 32) {
-    throw new Error(
-      `${key} must be at least 32 characters and generated from high-entropy randomness`,
+    assertConfig(
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.origin === origin &&
+        !parsed.username &&
+        !parsed.password &&
+        (!isProduction || parsed.protocol === "https:"),
+      `${key} must contain valid HTTP origins`,
     );
   }
-}
-
-function parseAbsoluteUrl(value: string, key: string): URL {
-  try {
-    return new URL(value);
-  } catch {
-    throw new Error(`${key} must be an absolute URL`);
-  }
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1";
+  return origins;
 }
 
 function assertHttpsOrTestLoopbackHttp(
@@ -164,312 +135,169 @@ function assertHttpsOrTestLoopbackHttp(
   key: string,
   appEnv: string,
 ) {
-  const parsed = parseAbsoluteUrl(value, key);
-  if (parsed.protocol === "https:") {
-    return;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${key} must be an absolute URL`);
   }
+  if (parsed.protocol === "https:") return;
   if (
     appEnv === "test" &&
     parsed.protocol === "http:" &&
-    isLoopbackHostname(parsed.hostname)
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
   ) {
     return;
   }
-  if (appEnv === "test") {
-    throw new Error(
-      `${key} must use https:// or loopback http://localhost|127.0.0.1 in test`,
-    );
-  }
-  throw new Error(`${key} must use https:// when APP_ENV is not test`);
+  throw new Error(
+    appEnv === "test"
+      ? `${key} must use https:// or loopback http://localhost|127.0.0.1 in test`
+      : `${key} must use https:// when APP_ENV is not test`,
+  );
 }
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): StaticConfig {
-  // Business policy is persisted in app_settings and loaded after database
-  // initialization. Keep legacy variables from influencing bootstrap defaults.
-  env = { ...env };
-  for (const key of MIGRATED_RUNTIME_POLICY_ENV_KEYS) {
-    delete env[key];
-  }
   const appEnv = env["APP_ENV"] ?? env["NODE_ENV"] ?? "development";
   const isProduction = appEnv === "production";
-  const smallDeployment = env["OIDC_SMALL_DEPLOYMENT"] === "true";
-  if (smallDeployment && !isProduction) {
-    throw new Error(
-      "OIDC_SMALL_DEPLOYMENT is only allowed when APP_ENV=production",
+  const isTest = appEnv === "test";
+  const intEnv = (key: string, fallback: number, min = 1) => {
+    const v = Number(env[key] ?? fallback);
+    assertConfig(
+      Number.isInteger(v) && v >= min,
+      `${key} must be a ${min === 0 ? "non-negative" : "positive"} integer`,
     );
-  }
-  const trustProxyHops = Number(
-    env["TRUST_PROXY_HOPS"] ?? (isProduction ? 1 : 0),
+    return v;
+  };
+  const boolEnv = (key: string, fallback: boolean) =>
+    env[key] !== undefined ? env[key] === "true" : fallback;
+  const reqSecret = (key: string) => {
+    const v = env[key] || (isTest ? `test-${key.toLowerCase()}` : "");
+    assertConfig(v, `${key} is required`);
+    assertConfig(
+      isTest || v.length >= 32,
+      `${key} must be at least 32 characters and generated from high-entropy randomness`,
+    );
+    return v;
+  };
+
+  const smallDeployment = env["OIDC_SMALL_DEPLOYMENT"] === "true";
+  assertConfig(
+    !smallDeployment || isProduction,
+    "OIDC_SMALL_DEPLOYMENT is only allowed when APP_ENV=production",
   );
+
+  const trustProxyHops = intEnv("TRUST_PROXY_HOPS", isProduction ? 1 : 0, 0);
   const trustedProxyCidrs = parseCsv(
     env["TRUSTED_PROXY_CIDRS"] ??
-      (trustProxyHops > 0
-        ? "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
-        : ""),
+      (trustProxyHops > 0 ? DEFAULT_TRUSTED_PROXY_CIDRS : ""),
   );
+  assertConfig(
+    trustProxyHops === 0 || trustedProxyCidrs.length > 0,
+    "TRUSTED_PROXY_CIDRS must contain at least one CIDR when TRUST_PROXY_HOPS is enabled",
+  );
+
   const emailVerificationEnabled =
     env["OIDC_EMAIL_VERIFICATION_ENABLED"] !== "false";
-  if (isProduction && !emailVerificationEnabled) {
-    throw new Error(
-      "OIDC_EMAIL_VERIFICATION_ENABLED must remain enabled when APP_ENV=production",
-    );
-  }
-  const emailVerifyCodeTtlSeconds = 600;
-  const emailVerifyResendCooldownSeconds = 60;
-  const emailVerifyMaxAttempts = 5;
-  const emailVerifyRateLimitSubjectMax = 4;
-  const emailVerifyRateLimitSubjectWindowSeconds = 600;
-  const emailVerifyRateLimitEmailMax = 2;
-  const emailVerifyRateLimitEmailWindowSeconds = 600;
-  const emailVerifyRateLimitDomainMax = 12;
-  const emailVerifyRateLimitDomainWindowSeconds = 600;
-  const emailVerifyRateLimitIpMax = 12;
-  const emailVerifyRateLimitIpWindowSeconds = 600;
-  const keyEncryptionSecret = requireSecret(
-    env,
-    "OIDC_KEY_ENCRYPTION_SECRET",
-    appEnv === "test",
+  assertConfig(
+    !isProduction || emailVerificationEnabled,
+    "OIDC_EMAIL_VERIFICATION_ENABLED must remain enabled when APP_ENV=production",
   );
-  const artifactEncryptionSecret = requireSecret(
-    env,
-    "OIDC_ARTIFACT_ENCRYPTION_SECRET",
-    appEnv === "test",
+
+  const keyEncryptionSecret = reqSecret("OIDC_KEY_ENCRYPTION_SECRET");
+  const artifactEncryptionSecret = reqSecret("OIDC_ARTIFACT_ENCRYPTION_SECRET");
+  assertConfig(
+    artifactEncryptionSecret !== keyEncryptionSecret,
+    "OIDC_ARTIFACT_ENCRYPTION_SECRET must be different from OIDC_KEY_ENCRYPTION_SECRET",
   );
-  assertStrongEncryptionSecret(
-    keyEncryptionSecret,
-    "OIDC_KEY_ENCRYPTION_SECRET",
-    appEnv,
-  );
-  assertStrongEncryptionSecret(
-    artifactEncryptionSecret,
-    "OIDC_ARTIFACT_ENCRYPTION_SECRET",
-    appEnv,
-  );
-  if (artifactEncryptionSecret === keyEncryptionSecret) {
-    throw new Error(
-      "OIDC_ARTIFACT_ENCRYPTION_SECRET must be different from OIDC_KEY_ENCRYPTION_SECRET",
-    );
-  }
+
   const port = Number(env["PORT"] ?? 3003);
   const databaseUrl = env["DATABASE_URL"];
-  const redisUrlRaw = env["REDIS_URL"]?.trim();
-  const redisUrl = redisUrlRaw ? redisUrlRaw : undefined;
+  const redisUrl = env["REDIS_URL"]?.trim() || undefined;
   const allowInMemoryStore =
-    env["OIDC_ALLOW_IN_MEMORY_STORE"] === "true" || appEnv === "test";
+    env["OIDC_ALLOW_IN_MEMORY_STORE"] === "true" || isTest;
   const issuer =
     env["OIDC_ISSUER"] ??
-    (appEnv === "test"
-      ? `http://127.0.0.1:${port}`
-      : `https://localhost:${port}`);
+    (isTest ? `http://127.0.0.1:${port}` : `https://localhost:${port}`);
   assertHttpsOrTestLoopbackHttp(issuer, "OIDC_ISSUER", appEnv);
-  const cookieKeysRaw = env["OIDC_COOKIE_KEYS"];
-  const parsedCookieKeys = cookieKeysRaw
-    ? cookieKeysRaw
-        .split(",")
-        .map((value) => value.trim())
-        .filter(Boolean)
-    : [];
-  const cookieKeys =
-    parsedCookieKeys.length > 0 ? parsedCookieKeys : [keyEncryptionSecret];
-  const oidcClientsConfigPath =
-    env["OIDC_CLIENTS_CONFIG_PATH"]?.trim() || "/app/config/oidc-clients.json";
-  const sessionTtlSeconds = 60 * 60 * 8;
-  const sessionIdleTtlSeconds = 60 * 60 * 2;
-  const interactionTtlSeconds = 60 * 15;
+
+  const parsedCookieKeys = parseCsv(env["OIDC_COOKIE_KEYS"]);
+  const cookieKeys = parsedCookieKeys.length
+    ? parsedCookieKeys
+    : [keyEncryptionSecret];
   const csrfSigningSecretRaw = env["OIDC_CSRF_SIGNING_SECRET"]?.trim();
   const csrfSigningSecret = csrfSigningSecretRaw || keyEncryptionSecret;
-  const csrfTokenTtlSeconds = 600;
-  const rateLimitFailClosed =
-    env["OIDC_RATE_LIMIT_FAIL_CLOSED"] !== undefined
-      ? env["OIDC_RATE_LIMIT_FAIL_CLOSED"] === "true"
-      : Boolean(redisUrl) && appEnv !== "test";
-  const rateLimitMemoryMaxKeys = Number(
-    env["OIDC_RATE_LIMIT_MEMORY_MAX_KEYS"] ?? 10000,
+  const rateLimitFailClosed = boolEnv(
+    "OIDC_RATE_LIMIT_FAIL_CLOSED",
+    Boolean(redisUrl) && !isTest,
   );
-  const rateLimitMemoryCleanupIntervalSeconds = Number(
-    env["OIDC_RATE_LIMIT_MEMORY_CLEANUP_INTERVAL_SECONDS"] ?? 60,
-  );
-  if (
-    !Number.isInteger(rateLimitMemoryMaxKeys) ||
-    rateLimitMemoryMaxKeys <= 0
-  ) {
-    throw new Error(
-      "OIDC_RATE_LIMIT_MEMORY_MAX_KEYS must be a positive integer",
-    );
-  }
-  if (
-    !Number.isInteger(rateLimitMemoryCleanupIntervalSeconds) ||
-    rateLimitMemoryCleanupIntervalSeconds <= 0
-  ) {
-    throw new Error(
-      "OIDC_RATE_LIMIT_MEMORY_CLEANUP_INTERVAL_SECONDS must be a positive integer",
-    );
-  }
-  const managementClientMaxPerProject = 10;
-  const managementClientMaxPerSubject = 30;
-  const managementProjectMaxActivePerSubject = 5;
-  const managementProjectCreateRateLimitSubjectMax = 3;
-  const managementProjectCreateRateLimitIpMax = 10;
-  const managementProjectCreateRateLimitWindowSeconds = 3600;
-  const managementClientCreateRateLimitSubjectMax = 5;
-  const managementClientCreateRateLimitIpMax = 20;
-  const managementClientCreateRateLimitWindowSeconds = 3600;
-  const clientSecretDefaultGraceSeconds = 86_400;
-  const clientSecretMaxGraceSeconds = 604_800;
-  const clientSecretRotateRateLimitSubjectMax = 10;
-  const clientSecretRotateRateLimitClientMax = 5;
-  const clientSecretRotateRateLimitIpMax = 20;
-  const clientSecretRotateRateLimitWindowSeconds = 3600;
-  const clientSecretRotateMinimumIntervalSeconds = 60;
-  if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
-    throw new Error("TRUST_PROXY_HOPS must be a non-negative integer");
-  }
-  if (trustProxyHops > 0 && trustedProxyCidrs.length === 0) {
-    throw new Error(
-      "TRUSTED_PROXY_CIDRS must contain at least one CIDR when TRUST_PROXY_HOPS is enabled",
-    );
-  }
-
-  const artifactOpportunisticCleanupEnabled =
-    env["OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_ENABLED"] !== undefined
-      ? env["OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_ENABLED"] === "true"
-      : false;
   const artifactOpportunisticCleanupSampleRate = Number(
     env["OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_SAMPLE_RATE"] ?? 0.05,
   );
-  const artifactOpportunisticCleanupBatchSize = Number(
-    env["OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_BATCH_SIZE"] ?? 1000,
+  assertConfig(
+    Number.isFinite(artifactOpportunisticCleanupSampleRate) &&
+      artifactOpportunisticCleanupSampleRate >= 0 &&
+      artifactOpportunisticCleanupSampleRate <= 1,
+    "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_SAMPLE_RATE must be between 0 and 1",
   );
-  const artifactOpportunisticCleanupIntervalSeconds = Number(
-    env["OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_INTERVAL_SECONDS"] ?? 10,
+  const authProvider = env["AUTH_PROVIDER"] ?? "cqut";
+  assertConfig(
+    authProvider !== "mock" || isTest,
+    "AUTH_PROVIDER=mock is only allowed when APP_ENV=test",
   );
-  if (
-    !Number.isFinite(artifactOpportunisticCleanupSampleRate) ||
-    artifactOpportunisticCleanupSampleRate < 0 ||
-    artifactOpportunisticCleanupSampleRate > 1
-  ) {
-    throw new Error(
-      "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_SAMPLE_RATE must be between 0 and 1",
+
+  if (isProduction) {
+    assertConfig(
+      parsedCookieKeys.length > 0,
+      "OIDC_COOKIE_KEYS is required when APP_ENV=production",
     );
-  }
-  if (
-    !Number.isInteger(artifactOpportunisticCleanupBatchSize) ||
-    artifactOpportunisticCleanupBatchSize <= 0
-  ) {
-    throw new Error(
-      "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_BATCH_SIZE must be a positive integer",
+    assertConfig(
+      csrfSigningSecretRaw,
+      "OIDC_CSRF_SIGNING_SECRET is required when APP_ENV=production",
     );
-  }
-  if (
-    !Number.isInteger(artifactOpportunisticCleanupIntervalSeconds) ||
-    artifactOpportunisticCleanupIntervalSeconds <= 0
-  ) {
-    throw new Error(
-      "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_INTERVAL_SECONDS must be a positive integer",
+    assertConfig(
+      csrfSigningSecret !== keyEncryptionSecret,
+      "OIDC_CSRF_SIGNING_SECRET must be different from OIDC_KEY_ENCRYPTION_SECRET",
     );
-  }
-  const signingKeyRefreshIntervalSeconds = Number(
-    env["OIDC_SIGNING_KEY_REFRESH_INTERVAL_SECONDS"] ?? 30,
-  );
-  if (
-    !Number.isInteger(signingKeyRefreshIntervalSeconds) ||
-    signingKeyRefreshIntervalSeconds <= 0
-  ) {
-    throw new Error(
-      "OIDC_SIGNING_KEY_REFRESH_INTERVAL_SECONDS must be a positive integer",
+    assertConfig(
+      !cookieKeys.includes(keyEncryptionSecret),
+      "OIDC_COOKIE_KEYS entries must be different from OIDC_KEY_ENCRYPTION_SECRET",
+    );
+    assertConfig(
+      !cookieKeys.includes(csrfSigningSecret),
+      "OIDC_COOKIE_KEYS entries must be different from OIDC_CSRF_SIGNING_SECRET",
+    );
+    assertConfig(
+      !allowInMemoryStore,
+      "OIDC_ALLOW_IN_MEMORY_STORE=true is not allowed when APP_ENV=production",
+    );
+    assertConfig(
+      databaseUrl,
+      "DATABASE_URL is required when APP_ENV=production",
+    );
+    if (smallDeployment) {
+      assertConfig(
+        redisUrl || !rateLimitFailClosed,
+        "OIDC_RATE_LIMIT_FAIL_CLOSED cannot be true without REDIS_URL when OIDC_SMALL_DEPLOYMENT=true",
+      );
+    } else {
+      assertConfig(redisUrl, "REDIS_URL is required when APP_ENV=production");
+      assertConfig(
+        rateLimitFailClosed,
+        "OIDC_RATE_LIMIT_FAIL_CLOSED must be true when APP_ENV=production",
+      );
+    }
+    assertConfig(
+      trustProxyHops === 1,
+      "TRUST_PROXY_HOPS must be 1 when APP_ENV=production",
+    );
+    assertConfig(
+      trustedProxyCidrs.length > 0,
+      "TRUSTED_PROXY_CIDRS must contain at least one CIDR when APP_ENV=production",
     );
   }
 
-  const artifactCleanupCron =
-    env["OIDC_ARTIFACT_CLEANUP_CRON"] ?? "*/5 * * * *";
-  const artifactCleanupBatchSize = Number(
-    env["OIDC_ARTIFACT_CLEANUP_BATCH_SIZE"] ?? 5000,
-  );
-  if (
-    !Number.isInteger(artifactCleanupBatchSize) ||
-    artifactCleanupBatchSize <= 0
-  ) {
-    throw new Error(
-      "OIDC_ARTIFACT_CLEANUP_BATCH_SIZE must be a positive integer",
-    );
-  }
-  const authProvider = env["AUTH_PROVIDER"] ?? "cqut";
-  if (authProvider === "mock" && appEnv !== "test") {
-    throw new Error("AUTH_PROVIDER=mock is only allowed when APP_ENV=test");
-  }
-  if (isProduction) {
-    if (parsedCookieKeys.length === 0) {
-      throw new Error("OIDC_COOKIE_KEYS is required when APP_ENV=production");
-    }
-    if (!csrfSigningSecretRaw) {
-      throw new Error(
-        "OIDC_CSRF_SIGNING_SECRET is required when APP_ENV=production",
-      );
-    }
-    if (csrfSigningSecret === keyEncryptionSecret) {
-      throw new Error(
-        "OIDC_CSRF_SIGNING_SECRET must be different from OIDC_KEY_ENCRYPTION_SECRET",
-      );
-    }
-    if (cookieKeys.some((value) => value === keyEncryptionSecret)) {
-      throw new Error(
-        "OIDC_COOKIE_KEYS entries must be different from OIDC_KEY_ENCRYPTION_SECRET",
-      );
-    }
-    if (cookieKeys.some((value) => value === csrfSigningSecret)) {
-      throw new Error(
-        "OIDC_COOKIE_KEYS entries must be different from OIDC_CSRF_SIGNING_SECRET",
-      );
-    }
-    if (allowInMemoryStore) {
-      throw new Error(
-        "OIDC_ALLOW_IN_MEMORY_STORE=true is not allowed when APP_ENV=production",
-      );
-    }
-    if (!databaseUrl) {
-      throw new Error("DATABASE_URL is required when APP_ENV=production");
-    }
-    if (smallDeployment) {
-      if (!redisUrl && rateLimitFailClosed) {
-        throw new Error(
-          "OIDC_RATE_LIMIT_FAIL_CLOSED cannot be true without REDIS_URL when OIDC_SMALL_DEPLOYMENT=true",
-        );
-      }
-    } else {
-      if (!redisUrl) {
-        throw new Error("REDIS_URL is required when APP_ENV=production");
-      }
-      if (!rateLimitFailClosed) {
-        throw new Error(
-          "OIDC_RATE_LIMIT_FAIL_CLOSED must be true when APP_ENV=production",
-        );
-      }
-    }
-    if (trustProxyHops !== 1) {
-      throw new Error("TRUST_PROXY_HOPS must be 1 when APP_ENV=production");
-    }
-    if (trustedProxyCidrs.length === 0) {
-      throw new Error(
-        "TRUSTED_PROXY_CIDRS must contain at least one CIDR when APP_ENV=production",
-      );
-    }
-  }
-  // The Grant anchors consent and outlives individual refresh tokens; under
-  // refresh-token rotation the grant must not expire before a still-valid
-  // rotated refresh token, so it defaults to (and is enforced ≥) the refresh TTL.
-  const refreshTokenTtlSeconds = 60 * 60 * 24 * 30;
-  const grantTtlSeconds = 60 * 60 * 24 * 90;
-  const agentApiEnabledRaw = env["OIDC_AGENT_API_ENABLED"];
-  const agentApiEnabled =
-    agentApiEnabledRaw === undefined
-      ? !isProduction
-      : agentApiEnabledRaw === "true";
-  const agentApiCorsOrigins = parseCorsOrigins(
-    env["OIDC_AGENT_API_CORS_ORIGINS"],
-    "OIDC_AGENT_API_CORS_ORIGINS",
-    isProduction,
-  );
   return {
+    ...DEFAULT_POLICY_VALUES,
     port,
     appEnv,
     isProduction,
@@ -479,17 +307,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): StaticConfig {
     schoolCode: env["SCHOOL_CODE"] ?? "cqut",
     authProvider,
     emailVerificationEnabled,
-    emailVerifyCodeTtlSeconds,
-    emailVerifyResendCooldownSeconds,
-    emailVerifyMaxAttempts,
-    emailVerifyRateLimitSubjectMax,
-    emailVerifyRateLimitSubjectWindowSeconds,
-    emailVerifyRateLimitEmailMax,
-    emailVerifyRateLimitEmailWindowSeconds,
-    emailVerifyRateLimitDomainMax,
-    emailVerifyRateLimitDomainWindowSeconds,
-    emailVerifyRateLimitIpMax,
-    emailVerifyRateLimitIpWindowSeconds,
     providerTimeoutMs: Number(env["PROVIDER_TIMEOUT_MS"] ?? 10000),
     providerTotalTimeoutMs: Number(env["PROVIDER_TOTAL_TIMEOUT_MS"] ?? 20000),
     cqutUisBaseUrl: (
@@ -509,108 +326,44 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): StaticConfig {
     cookieSecure:
       env["OIDC_COOKIE_SECURE"] !== undefined
         ? env["OIDC_COOKIE_SECURE"] !== "false"
-        : appEnv !== "test",
+        : !isTest,
     csrfSigningSecret,
-    csrfTokenTtlSeconds,
-    sessionTtlSeconds,
-    sessionIdleTtlSeconds,
-    interactionTtlSeconds,
-    authorizationCodeTtlSeconds: 60,
-    accessTokenTtlSeconds: 60 * 5,
-    idTokenTtlSeconds: 60 * 5,
-    refreshTokenTtlSeconds,
-    grantTtlSeconds,
-    artifactCleanupCron,
-    artifactCleanupBatchSize,
-    loginRateLimitMax: 10,
-    loginRateLimitWindowSeconds: 60,
-    loginFailureLimit: 5,
-    loginFailureWindowSeconds: 60 * 5,
-    tokenRateLimitMax: 20,
-    tokenRateLimitWindowSeconds: 60,
-    managementProjectMaxActivePerSubject,
-    managementProjectCreateRateLimitSubjectMax,
-    managementProjectCreateRateLimitIpMax,
-    managementProjectCreateRateLimitWindowSeconds,
-    managementProjectQuotaAdminExempt: true,
-    managementClientMaxPerProject,
-    managementClientMaxPerSubject,
-    managementClientCreateRateLimitSubjectMax,
-    managementClientCreateRateLimitIpMax,
-    managementClientCreateRateLimitWindowSeconds,
-    managementClientQuotaAdminExempt: true,
-    clientSecretDefaultGraceSeconds,
-    clientSecretMaxGraceSeconds,
-    clientSecretRotateRateLimitSubjectMax,
-    clientSecretRotateRateLimitClientMax,
-    clientSecretRotateRateLimitIpMax,
-    clientSecretRotateRateLimitWindowSeconds,
-    clientSecretRotateMinimumIntervalSeconds,
+    artifactCleanupCron: env["OIDC_ARTIFACT_CLEANUP_CRON"] ?? "*/5 * * * *",
+    artifactCleanupBatchSize: intEnv("OIDC_ARTIFACT_CLEANUP_BATCH_SIZE", 5000),
     rateLimitFailClosed,
-    rateLimitMemoryMaxKeys,
-    rateLimitMemoryCleanupIntervalSeconds,
-    artifactOpportunisticCleanupEnabled,
+    rateLimitMemoryMaxKeys: intEnv("OIDC_RATE_LIMIT_MEMORY_MAX_KEYS", 10000),
+    rateLimitMemoryCleanupIntervalSeconds: intEnv(
+      "OIDC_RATE_LIMIT_MEMORY_CLEANUP_INTERVAL_SECONDS",
+      60,
+    ),
+    artifactOpportunisticCleanupEnabled: boolEnv(
+      "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_ENABLED",
+      false,
+    ),
     artifactOpportunisticCleanupSampleRate,
-    artifactOpportunisticCleanupBatchSize,
-    artifactOpportunisticCleanupIntervalSeconds,
-    signingKeyRefreshIntervalSeconds,
-    oidcClientsConfigPath,
+    artifactOpportunisticCleanupBatchSize: intEnv(
+      "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_BATCH_SIZE",
+      1000,
+    ),
+    artifactOpportunisticCleanupIntervalSeconds: intEnv(
+      "OIDC_ARTIFACT_OPPORTUNISTIC_CLEANUP_INTERVAL_SECONDS",
+      10,
+    ),
+    signingKeyRefreshIntervalSeconds: intEnv(
+      "OIDC_SIGNING_KEY_REFRESH_INTERVAL_SECONDS",
+      30,
+    ),
+    oidcClientsConfigPath:
+      env["OIDC_CLIENTS_CONFIG_PATH"]?.trim() ||
+      "/app/config/oidc-clients.json",
     adminSubjectIds: parseCsv(env["OIDC_ADMIN_SUBJECT_IDS"]),
-    autoSeedSigningKey:
-      env["OIDC_AUTO_SEED_SIGNING_KEY"] !== undefined
-        ? env["OIDC_AUTO_SEED_SIGNING_KEY"] === "true"
-        : appEnv === "test",
-    agentApiEnabled,
-    agentApiCorsOrigins,
+    autoSeedSigningKey: boolEnv("OIDC_AUTO_SEED_SIGNING_KEY", isTest),
+    agentApiEnabled: boolEnv("OIDC_AGENT_API_ENABLED", !isProduction),
+    agentApiCorsOrigins: parseCorsOrigins(
+      env["OIDC_AGENT_API_CORS_ORIGINS"],
+      "OIDC_AGENT_API_CORS_ORIGINS",
+      isProduction,
+    ),
     smallDeployment,
   };
 }
-
-const MIGRATED_RUNTIME_POLICY_ENV_KEYS = [
-  "OIDC_CSRF_TOKEN_TTL_SECONDS",
-  "OIDC_SESSION_TTL_SECONDS",
-  "OIDC_SESSION_IDLE_TTL_SECONDS",
-  "OIDC_INTERACTION_TTL_SECONDS",
-  "OIDC_AUTHORIZATION_CODE_TTL_SECONDS",
-  "OIDC_ACCESS_TOKEN_TTL_SECONDS",
-  "OIDC_ID_TOKEN_TTL_SECONDS",
-  "OIDC_REFRESH_TTL_SECONDS",
-  "OIDC_GRANT_TTL_SECONDS",
-  "OIDC_EMAIL_VERIFY_CODE_TTL_SECONDS",
-  "OIDC_EMAIL_VERIFY_RESEND_COOLDOWN_SECONDS",
-  "OIDC_EMAIL_VERIFY_MAX_ATTEMPTS",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_SUBJECT_MAX",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_SUBJECT_WINDOW_SECONDS",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_EMAIL_MAX",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_EMAIL_WINDOW_SECONDS",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_DOMAIN_MAX",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_DOMAIN_WINDOW_SECONDS",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_IP_MAX",
-  "OIDC_EMAIL_VERIFY_RATE_LIMIT_IP_WINDOW_SECONDS",
-  "OIDC_LOGIN_RATE_LIMIT_MAX",
-  "OIDC_LOGIN_RATE_LIMIT_WINDOW_SECONDS",
-  "OIDC_LOGIN_FAILURE_LIMIT",
-  "OIDC_LOGIN_FAILURE_WINDOW_SECONDS",
-  "OIDC_TOKEN_RATE_LIMIT_MAX",
-  "OIDC_TOKEN_RATE_LIMIT_WINDOW_SECONDS",
-  "OIDC_MANAGEMENT_PROJECT_MAX_ACTIVE_PER_SUBJECT",
-  "OIDC_MANAGEMENT_PROJECT_CREATE_RATE_LIMIT_SUBJECT_MAX",
-  "OIDC_MANAGEMENT_PROJECT_CREATE_RATE_LIMIT_IP_MAX",
-  "OIDC_MANAGEMENT_PROJECT_CREATE_RATE_LIMIT_WINDOW_SECONDS",
-  "OIDC_MANAGEMENT_PROJECT_QUOTA_ADMIN_EXEMPT",
-  "OIDC_MANAGEMENT_CLIENT_MAX_PER_PROJECT",
-  "OIDC_MANAGEMENT_CLIENT_MAX_PENDING_PER_PROJECT",
-  "OIDC_MANAGEMENT_CLIENT_MAX_PER_SUBJECT",
-  "OIDC_MANAGEMENT_CLIENT_MAX_PENDING_PER_SUBJECT",
-  "OIDC_MANAGEMENT_CLIENT_CREATE_RATE_LIMIT_SUBJECT_MAX",
-  "OIDC_MANAGEMENT_CLIENT_CREATE_RATE_LIMIT_IP_MAX",
-  "OIDC_MANAGEMENT_CLIENT_CREATE_RATE_LIMIT_WINDOW_SECONDS",
-  "OIDC_MANAGEMENT_CLIENT_QUOTA_ADMIN_EXEMPT",
-  "OIDC_CLIENT_SECRET_DEFAULT_GRACE_SECONDS",
-  "OIDC_CLIENT_SECRET_MAX_GRACE_SECONDS",
-  "OIDC_CLIENT_SECRET_ROTATE_RATE_LIMIT_SUBJECT_MAX",
-  "OIDC_CLIENT_SECRET_ROTATE_RATE_LIMIT_CLIENT_MAX",
-  "OIDC_CLIENT_SECRET_ROTATE_RATE_LIMIT_IP_MAX",
-  "OIDC_CLIENT_SECRET_ROTATE_RATE_LIMIT_WINDOW_SECONDS",
-  "OIDC_CLIENT_SECRET_ROTATE_MINIMUM_INTERVAL_SECONDS",
-] as const;

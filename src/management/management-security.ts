@@ -3,152 +3,108 @@ import type { Request, Response } from "express";
 import type { StaticConfig } from "../config.js";
 import { base64Url, parseCookies, sha256 } from "../utils.js";
 
-export function managementSessionCookieName(
-  config: Pick<StaticConfig, "cookieSecure">,
-) {
-  return config.cookieSecure ? "__Host-cqut_manage_sid" : "cqut_manage_sid";
-}
+type CookieCfg = Pick<StaticConfig, "cookieSecure">;
 
-function managementNonceCookieName(config: Pick<StaticConfig, "cookieSecure">) {
-  return config.cookieSecure ? "__Host-cqut_manage_csrf" : "cqut_manage_csrf";
-}
+const cookieName = (cfg: CookieCfg, suffix: "sid" | "csrf") =>
+  `${cfg.cookieSecure ? "__Host-" : ""}cqut_manage_${suffix}`;
 
-export function readManagementSessionToken(
-  request: Request,
-  config: Pick<StaticConfig, "cookieSecure">,
-) {
-  return parseCookies(request.get("cookie"))[
-    managementSessionCookieName(config)
-  ];
-}
+const cookieOpts = (cfg: CookieCfg, maxAgeSeconds?: number) => ({
+  httpOnly: true,
+  secure: cfg.cookieSecure,
+  sameSite: "lax" as const,
+  path: "/",
+  ...(maxAgeSeconds !== undefined ? { maxAge: maxAgeSeconds * 1000 } : {}),
+});
+
+const readCookie = (req: Request, cfg: CookieCfg, suffix: "sid" | "csrf") =>
+  parseCookies(req.get("cookie"))[cookieName(cfg, suffix)];
+
+const signCsrf = (secret: string, payload: string) =>
+  createHmac("sha256", secret).update(payload).digest();
+
+export const managementSessionCookieName = (cfg: CookieCfg) =>
+  cookieName(cfg, "sid");
+export const readManagementSessionToken = (req: Request, cfg: CookieCfg) =>
+  readCookie(req, cfg, "sid");
+export const readManagementNonce = (req: Request, cfg: CookieCfg) =>
+  readCookie(req, cfg, "csrf");
+export const clearManagementSessionCookie = (res: Response, cfg: CookieCfg) =>
+  res.clearCookie(cookieName(cfg, "sid"), cookieOpts(cfg));
+export const clearManagementNonceCookie = (res: Response, cfg: CookieCfg) =>
+  res.clearCookie(cookieName(cfg, "csrf"), cookieOpts(cfg));
 
 export function setManagementSessionCookie(
-  response: Response,
-  config: Pick<StaticConfig, "cookieSecure" | "sessionTtlSeconds">,
+  res: Response,
+  cfg: Pick<StaticConfig, "cookieSecure" | "sessionTtlSeconds">,
   token: string,
 ) {
-  response.cookie(managementSessionCookieName(config), token, {
-    httpOnly: true,
-    secure: config.cookieSecure,
-    sameSite: "lax",
-    path: "/",
-    maxAge: config.sessionTtlSeconds * 1000,
-  });
-}
-
-export function clearManagementSessionCookie(
-  response: Response,
-  config: Pick<StaticConfig, "cookieSecure">,
-) {
-  response.clearCookie(managementSessionCookieName(config), {
-    httpOnly: true,
-    secure: config.cookieSecure,
-    sameSite: "lax",
-    path: "/",
-  });
-}
-
-export function clearManagementNonceCookie(
-  response: Response,
-  config: Pick<StaticConfig, "cookieSecure">,
-) {
-  response.clearCookie(managementNonceCookieName(config), {
-    httpOnly: true,
-    secure: config.cookieSecure,
-    sameSite: "lax",
-    path: "/",
-  });
+  res.cookie(
+    cookieName(cfg, "sid"),
+    token,
+    cookieOpts(cfg, cfg.sessionTtlSeconds),
+  );
 }
 
 export function rotateManagementNonceCookie(
-  response: Response,
-  config: Pick<StaticConfig, "cookieSecure" | "csrfTokenTtlSeconds">,
+  res: Response,
+  cfg: Pick<StaticConfig, "cookieSecure" | "csrfTokenTtlSeconds">,
 ) {
-  const name = managementNonceCookieName(config);
   const nonce = base64Url(randomBytes(24));
-  response.cookie(name, nonce, {
-    httpOnly: true,
-    secure: config.cookieSecure,
-    sameSite: "lax",
-    path: "/",
-    maxAge: config.csrfTokenTtlSeconds * 1000,
-  });
+  res.cookie(
+    cookieName(cfg, "csrf"),
+    nonce,
+    cookieOpts(cfg, cfg.csrfTokenTtlSeconds),
+  );
   return nonce;
 }
 
-export function ensureManagementNonce(
-  request: Request,
-  response: Response,
-  config: Pick<StaticConfig, "cookieSecure" | "csrfTokenTtlSeconds">,
-) {
-  const existing = readManagementNonce(request, config);
-  if (existing) {
-    return existing;
-  }
-  return rotateManagementNonceCookie(response, config);
-}
+export const ensureManagementNonce = (
+  req: Request,
+  res: Response,
+  cfg: Pick<StaticConfig, "cookieSecure" | "csrfTokenTtlSeconds">,
+) => readManagementNonce(req, cfg) ?? rotateManagementNonceCookie(res, cfg);
 
 export function issueManagementCsrf(
-  config: Pick<StaticConfig, "csrfSigningSecret" | "csrfTokenTtlSeconds">,
+  cfg: Pick<StaticConfig, "csrfSigningSecret" | "csrfTokenTtlSeconds">,
   binding: string,
   now = Math.floor(Date.now() / 1000),
 ) {
-  const payload = `${now + config.csrfTokenTtlSeconds}.${sha256(binding)}`;
-  const signature = createHmac("sha256", config.csrfSigningSecret)
-    .update(payload)
-    .digest("base64url");
-  return `${payload}.${signature}`;
+  const payload = `${now + cfg.csrfTokenTtlSeconds}.${sha256(binding)}`;
+  return `${payload}.${base64Url(signCsrf(cfg.csrfSigningSecret, payload))}`;
 }
 
 export function validateManagementCsrf(
-  request: Request,
-  config: Pick<StaticConfig, "appEnv" | "csrfSigningSecret" | "issuer">,
+  req: Request,
+  cfg: Pick<StaticConfig, "appEnv" | "csrfSigningSecret" | "issuer">,
   binding: string,
   now = Math.floor(Date.now() / 1000),
 ) {
-  const origin = request.get("origin");
-  const isDevelopmentOrigin =
-    (config.appEnv === "development" || config.appEnv === "test") &&
+  const origin = req.get("origin");
+  const isDevOrigin =
+    (cfg.appEnv === "development" || cfg.appEnv === "test") &&
     (origin === "http://localhost:5173" || origin === "http://127.0.0.1:5173");
-  if (
-    origin &&
-    origin !== new URL(config.issuer).origin &&
-    !isDevelopmentOrigin
-  ) {
+  if (origin && origin !== new URL(cfg.issuer).origin && !isDevOrigin)
     return false;
-  }
-  const token = request.get("x-csrf-token");
-  if (!token) {
-    return false;
-  }
-  const parts = token.split(".");
-  if (parts.length !== 3) {
-    return false;
-  }
-  const [expiresRaw, bindingHash, signature] = parts;
+  const parts = req.get("x-csrf-token")?.split(".");
+  if (parts?.length !== 3) return false;
+  const [expiresRaw, bindingHash, sig] = parts;
   const expires = Number(expiresRaw);
   if (
     !Number.isInteger(expires) ||
     expires < now ||
     bindingHash !== sha256(binding)
-  ) {
+  )
     return false;
-  }
-  const expected = createHmac("sha256", config.csrfSigningSecret)
-    .update(`${expiresRaw}.${bindingHash}`)
-    .digest();
-  let actual: Buffer;
+  const expected = signCsrf(
+    cfg.csrfSigningSecret,
+    `${expiresRaw}.${bindingHash}`,
+  );
   try {
-    actual = Buffer.from(signature ?? "", "base64url");
+    const actual = Buffer.from(sig ?? "", "base64url");
+    return (
+      expected.length === actual.length && timingSafeEqual(expected, actual)
+    );
   } catch {
     return false;
   }
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
-}
-
-export function readManagementNonce(
-  request: Request,
-  config: Pick<StaticConfig, "cookieSecure">,
-) {
-  return parseCookies(request.get("cookie"))[managementNonceCookieName(config)];
 }

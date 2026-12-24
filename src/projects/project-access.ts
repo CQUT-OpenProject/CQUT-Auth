@@ -6,27 +6,62 @@ import {
   type ProjectRole,
 } from "../persistence/contracts.js";
 
+const PROJECT_ACTIONS = [
+  "view",
+  "manage_project",
+  "manage_members",
+  "write_client",
+  "rotate_secret",
+  "revoke_authorizations",
+  "revoke_secret",
+  "disable_client",
+] as const;
+
+const OWNER_OR_ADMIN_ACTIONS = new Set<ProjectAction>([
+  "revoke_secret",
+  "disable_client",
+]);
+const OWNER_ONLY_ACTIONS = new Set<ProjectAction>([
+  "manage_project",
+  "manage_members",
+]);
+const ARCHIVED_ADMIN_ACTIONS = new Set<ProjectAction>([
+  "revoke_authorizations",
+  "revoke_secret",
+  "disable_client",
+]);
+
 export type ProjectActor = {
   subjectId: string;
   isAdmin: boolean;
   sourceIp?: string;
 };
 
-export type ProjectAction =
-  | "view"
-  | "manage_project"
-  | "manage_members"
-  | "write_client"
-  | "rotate_secret"
-  | "revoke_authorizations"
-  | "revoke_secret"
-  | "disable_client";
+export type ProjectAction = (typeof PROJECT_ACTIONS)[number];
 
 export type ProjectWriteAuthorization = {
   actor: ProjectActor;
   projectId: string;
   action: Exclude<ProjectAction, "view" | "manage_project" | "manage_members">;
 };
+
+function checkAccess(
+  actor: ProjectActor,
+  project: ProjectRecord,
+  role: ProjectRole | null,
+  action: ProjectAction,
+): "ok" | "not_found" | "denied" | "archived" {
+  if (!role && !actor.isAdmin) return "not_found";
+  if (!allowed(actor, role, action)) return "denied";
+  if (
+    project.status === "archived" &&
+    action !== "view" &&
+    !(actor.isAdmin && ARCHIVED_ADMIN_ACTIONS.has(action))
+  ) {
+    return "archived";
+  }
+  return "ok";
+}
 
 export function assertProjectAccess(
   actor: ProjectActor,
@@ -39,13 +74,16 @@ export function assertProjectAccess(
     if (!actor.isAdmin) notFound();
     return;
   }
-  if (!role && !actor.isAdmin) notFound();
-  if (!allowed(actor, role, action)) denied();
-  if (
-    project.status === "archived" &&
-    action !== "view" &&
-    !(actor.isAdmin && isArchivedAdminAction(action))
-  ) {
+  const decision = checkAccess(actor, project, role, action);
+  if (decision === "not_found") notFound();
+  if (decision === "denied") {
+    throw new ClientManagementError(
+      403,
+      "access_denied",
+      "project role is insufficient",
+    );
+  }
+  if (decision === "archived") {
     throw new ClientManagementError(
       409,
       "project_archived",
@@ -65,10 +103,7 @@ export class ProjectAccessService {
       actor.subjectId,
     );
     assertProjectAccess(actor, project, role, action);
-    return {
-      project,
-      role: projectId === SYSTEM_PROJECT_ID ? null : role,
-    };
+    return { project, role: projectId === SYSTEM_PROJECT_ID ? null : role };
   }
 
   capabilities(
@@ -76,17 +111,9 @@ export class ProjectAccessService {
     project: ProjectRecord,
     role: ProjectRole | null,
   ) {
-    const actions: ProjectAction[] = [
-      "view",
-      "manage_project",
-      "manage_members",
-      "write_client",
-      "rotate_secret",
-      "revoke_authorizations",
-      "revoke_secret",
-      "disable_client",
-    ];
-    return actions.filter((action) => can(actor, project, role, action));
+    return PROJECT_ACTIONS.filter((action) =>
+      can(actor, project, role, action),
+    );
   }
 }
 
@@ -99,16 +126,7 @@ export function can(
   if (project.projectId === SYSTEM_PROJECT_ID) {
     return actor.isAdmin && action !== "manage_members";
   }
-  if (!role && !actor.isAdmin) return false;
-  if (!allowed(actor, role, action)) return false;
-  if (
-    project.status === "archived" &&
-    action !== "view" &&
-    !(actor.isAdmin && isArchivedAdminAction(action))
-  ) {
-    return false;
-  }
-  return true;
+  return checkAccess(actor, project, role, action) === "ok";
 }
 
 function allowed(
@@ -117,29 +135,12 @@ function allowed(
   action: ProjectAction,
 ) {
   if (action === "view") return !!role || actor.isAdmin;
-  if (["revoke_secret", "disable_client"].includes(action))
+  if (OWNER_OR_ADMIN_ACTIONS.has(action))
     return role === "owner" || actor.isAdmin;
-  if (["manage_project", "manage_members"].includes(action))
-    return role === "owner";
+  if (OWNER_ONLY_ACTIONS.has(action)) return role === "owner";
   return role === "owner" || role === "maintainer";
-}
-
-function isArchivedAdminAction(action: ProjectAction): boolean {
-  return (
-    action === "revoke_authorizations" ||
-    action === "revoke_secret" ||
-    action === "disable_client"
-  );
 }
 
 function notFound(): never {
   throw new ClientManagementError(404, "not_found", "project not found");
-}
-
-function denied(): never {
-  throw new ClientManagementError(
-    403,
-    "access_denied",
-    "project role is insufficient",
-  );
 }

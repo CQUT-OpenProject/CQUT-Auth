@@ -4,99 +4,64 @@ import { test } from "vite-plus/test";
 import type { Pool } from "pg";
 import { ArtifactPayloadCipherServiceImpl } from "../src/persistence/artifact-payload-cipher.service.js";
 import { OidcArtifactRepositoryImpl } from "../src/persistence/oidc-artifact.repository.js";
+import { FakePool } from "./oidc-op.helpers.js";
 
-const TEST_ARTIFACT_SECRET = "test-oidc-artifact-secret";
+const SECRET = "test-oidc-artifact-secret";
+const cipher = new ArtifactPayloadCipherServiceImpl(SECRET);
+const hash = (value: string) =>
+  createHmac("sha256", SECRET).update(value).digest("hex");
 
-function lookupHash(value: string) {
-  return createHmac("sha256", TEST_ARTIFACT_SECRET).update(value).digest("hex");
-}
-
-type FakeQueryResult = {
-  rows?: Record<string, unknown>[];
-  rowCount?: number;
-};
-
-class FakePool {
-  readonly calls: Array<{ sql: string; values: unknown[] | undefined }> = [];
-
-  constructor(
-    private readonly responder: (
-      sql: string,
-      values: unknown[] | undefined,
-    ) => FakeQueryResult,
-  ) {}
-
-  async query(sql: string, values?: unknown[]) {
-    this.calls.push({ sql, values });
-    const result = this.responder(sql, values);
-    return {
-      rows: result.rows ?? [],
-      rowCount: result.rowCount ?? (result.rows ? result.rows.length : 0),
-    };
-  }
-
-  async connect() {
-    return {
-      query: async (sql: string, values?: unknown[]) => {
-        this.calls.push({ sql, values });
-        const result = this.responder(sql, values);
-        return {
-          rows: result.rows ?? [],
-          rowCount: result.rowCount ?? (result.rows ? result.rows.length : 0),
-        };
-      },
-      release: () => undefined,
-    };
-  }
-}
-
-function createRepository(pool: FakePool) {
-  const cipher = new ArtifactPayloadCipherServiceImpl(TEST_ARTIFACT_SECRET);
-  return new OidcArtifactRepositoryImpl(
-    () => pool as unknown as Pool,
+const createRepo = (pool?: FakePool) =>
+  new OidcArtifactRepositoryImpl(
+    () => pool as unknown as Pool | undefined,
     900,
-    {
-      enabled: false,
-      sampleRate: 0,
-      batchSize: 100,
-      minIntervalSeconds: 30,
-    },
+    { enabled: false, sampleRate: 0, batchSize: 100, minIntervalSeconds: 30 },
     cipher,
   );
-}
 
-function createInMemoryRepository() {
-  const cipher = new ArtifactPayloadCipherServiceImpl(TEST_ARTIFACT_SECRET);
-  return new OidcArtifactRepositoryImpl(
-    () => undefined,
-    900,
-    {
-      enabled: false,
-      sampleRate: 0,
-      batchSize: 100,
-      minIntervalSeconds: 30,
-    },
-    cipher,
-  );
-}
+const row = (overrides: Record<string, unknown>) => ({
+  id: "AuthorizationCode:code-1",
+  kind: "AuthorizationCode",
+  grant_id_hash: null,
+  uid_hash: hash("uid-1"),
+  user_code_hash: null,
+  expires_at: new Date(Date.now() + 60_000),
+  consumed_at: null,
+  created_at: new Date(),
+  ...overrides,
+});
+
+const pendingLogin = (suffix: string) => ({
+  principal: {
+    subjectId: `subject-${suffix}`,
+    schoolUid: `student-${suffix}`,
+    school: "cqut",
+    studentStatus: "active" as const,
+    identitySource: "mock",
+    identityKey: `mock:student-${suffix}`,
+    emailVerified: false,
+    preferredUsername: `student-${suffix}`,
+  },
+  authTime: 1,
+  emailVerification: {
+    email: "target@example.com",
+    codeHash: "correct-hash",
+    expiresAt: 10_000,
+    attempts: 0,
+    nextResendAt: 2_000,
+  },
+});
+
+const isInvalidGrant = (e: unknown) =>
+  e instanceof Error && e.message === "invalid_grant";
 
 test("upsertArtifact stores encrypted envelope instead of plaintext payload", async () => {
-  const pool = new FakePool((sql) => {
-    if (sql.includes("select lifecycle_status")) {
-      return {
-        rows: [
-          {
-            lifecycle_status: "active",
-            authorization_generation: 1,
-          },
-        ],
-      };
-    }
-    return { rowCount: 1 };
-  });
-  const repository = createRepository(pool);
-
-  await repository.upsertArtifact(
+  const pool = new FakePool((sql) =>
+    sql.includes("select lifecycle_status")
+      ? { rows: [{ lifecycle_status: "active", authorization_generation: 1 }] }
+      : { rowCount: 1 },
+  );
+  await createRepo(pool).upsertArtifact(
     "AuthorizationCode:code-1",
     "AuthorizationCode",
     {
@@ -107,141 +72,99 @@ test("upsertArtifact stores encrypted envelope instead of plaintext payload", as
     },
     120,
   );
-
-  const insertCall = pool.calls.find((call) =>
-    call.sql.includes("insert into oidc_artifacts"),
+  const insert = pool.calls.find((c) =>
+    c.sql.includes("insert into oidc_artifacts"),
   );
-  assert.ok(insertCall);
-  assert.equal(insertCall.values?.[2], lookupHash("grant-1"));
-  assert.equal(insertCall.values?.[3], lookupHash("client-a"));
-  assert.equal(insertCall.values?.[4], 1);
-  assert.equal(insertCall.values?.[5], lookupHash("uid-1"));
-  assert.equal(insertCall.values?.[6], null);
-  const serializedPayload = insertCall.values?.[7];
-  assert.equal(typeof serializedPayload, "string");
-  const payload = JSON.parse(serializedPayload as string) as Record<
+  assert.ok(insert);
+  assert.deepEqual(insert.values?.slice(2, 7), [
+    hash("grant-1"),
+    hash("client-a"),
+    1,
+    hash("uid-1"),
+    null,
+  ]);
+  const payload = JSON.parse(insert.values?.[7] as string) as Record<
     string,
     unknown
   >;
-
+  const ct = payload["ciphertext"] as string;
   assert.equal(payload["version"], 1);
-  assert.equal(typeof payload["ciphertext"], "string");
-  assert.equal(
-    (payload["ciphertext"] as string).startsWith("v2$scrypt$"),
-    false,
-  );
-  assert.equal((payload["ciphertext"] as string).includes("top-secret"), false);
-  assert.equal((payload["ciphertext"] as string).includes("uid-1"), false);
+  assert.equal(typeof ct, "string");
+  assert.equal(ct.startsWith("v2$scrypt$"), false);
+  assert.equal(ct.includes("top-secret"), false);
+  assert.equal(ct.includes("uid-1"), false);
 });
 
 test("revokeArtifactsByClientId deletes only revocable artifacts for one client", async () => {
-  const repository = createInMemoryRepository();
-  for (const kind of [
+  const repo = createRepo();
+  const revocable = [
     "AuthorizationCode",
     "AccessToken",
     "RefreshToken",
     "Grant",
-    "Session",
-  ]) {
-    await repository.upsertArtifact(
+  ];
+  for (const kind of [...revocable, "Session"]) {
+    await repo.upsertArtifact(
       `${kind}:a`,
       kind,
       { clientId: "client-a", value: kind },
       120,
     );
-    await repository.upsertArtifact(
+    await repo.upsertArtifact(
       `${kind}:b`,
       kind,
       { clientId: "client-b", value: kind },
       120,
     );
   }
-
-  await repository.revokeArtifactsByClientId("client-a");
-
-  for (const kind of [
-    "AuthorizationCode",
-    "AccessToken",
-    "RefreshToken",
-    "Grant",
-  ]) {
-    assert.equal(await repository.findArtifact(`${kind}:a`), undefined);
-    assert.ok(await repository.findArtifact(`${kind}:b`));
+  await repo.revokeArtifactsByClientId("client-a");
+  for (const kind of revocable) {
+    assert.equal(await repo.findArtifact(`${kind}:a`), undefined);
+    assert.ok(await repo.findArtifact(`${kind}:b`));
   }
-  assert.ok(await repository.findArtifact("Session:a"));
-  assert.ok(await repository.findArtifact("Session:b"));
+  assert.ok(await repo.findArtifact("Session:a"));
+  assert.ok(await repo.findArtifact("Session:b"));
 });
 
 test("findArtifact decrypts encrypted envelope from database", async () => {
-  const cipher = new ArtifactPayloadCipherServiceImpl(TEST_ARTIFACT_SECRET);
-  const encryptedPayload = {
+  const payload = {
     version: 1,
-    ciphertext: await cipher.encryptPayload({
-      uid: "uid-1",
-      value: "ok",
-    }),
+    ciphertext: await cipher.encryptPayload({ uid: "uid-1", value: "ok" }),
   };
-
-  const pool = new FakePool((sql) => {
-    if (sql.includes("where id = $1")) {
-      return {
-        rows: [
-          {
-            id: "AuthorizationCode:code-1",
-            kind: "AuthorizationCode",
-            grant_id_hash: lookupHash("grant-1"),
-            uid_hash: lookupHash("uid-1"),
-            user_code_hash: null,
-            payload: encryptedPayload,
-            expires_at: new Date(Date.now() + 60_000),
-            consumed_at: null,
-            created_at: new Date(),
-          },
-        ],
-      };
-    }
-    return { rows: [] };
-  });
-  const repository = createRepository(pool);
-
-  const artifact = await repository.findArtifact("AuthorizationCode:code-1");
+  const pool = new FakePool((sql) =>
+    sql.includes("where id = $1")
+      ? { rows: [row({ grant_id_hash: hash("grant-1"), payload })] }
+      : { rows: [] },
+  );
+  const artifact = await createRepo(pool).findArtifact(
+    "AuthorizationCode:code-1",
+  );
   assert.equal(artifact?.["value"], "ok");
   assert.equal(artifact?.["uid"], "uid-1");
 });
 
 test("findArtifact returns undefined for invalid payload envelope", async () => {
-  const pool = new FakePool((sql) => {
-    if (sql.includes("where id = $1")) {
-      return {
-        rows: [
-          {
-            id: "AuthorizationCode:legacy-1",
-            kind: "AuthorizationCode",
-            grant_id_hash: null,
-            uid_hash: lookupHash("uid-legacy"),
-            user_code_hash: null,
-            payload: {
-              uid: "uid-legacy",
-              value: "plaintext",
-            },
-            expires_at: new Date(Date.now() + 60_000),
-            consumed_at: null,
-            created_at: new Date(),
-          },
-        ],
-      };
-    }
-    return { rows: [] };
-  });
-  const repository = createRepository(pool);
-
-  const artifact = await repository.findArtifact("AuthorizationCode:legacy-1");
-  assert.equal(artifact, undefined);
+  const pool = new FakePool((sql) =>
+    sql.includes("where id = $1")
+      ? {
+          rows: [
+            row({
+              id: "AuthorizationCode:legacy-1",
+              uid_hash: hash("uid-legacy"),
+              payload: { uid: "uid-legacy", value: "plaintext" },
+            }),
+          ],
+        }
+      : { rows: [] },
+  );
+  assert.equal(
+    await createRepo(pool).findArtifact("AuthorizationCode:legacy-1"),
+    undefined,
+  );
 });
 
 test("findArtifactByUid includes kind filter when provided", async () => {
-  const cipher = new ArtifactPayloadCipherServiceImpl(TEST_ARTIFACT_SECRET);
-  const encryptedPayload = {
+  const payload = {
     version: 1,
     ciphertext: await cipher.encryptPayload({
       kind: "Session",
@@ -249,134 +172,89 @@ test("findArtifactByUid includes kind filter when provided", async () => {
       value: "session-payload",
     }),
   };
-
   const pool = new FakePool((sql, values) => {
-    if (sql.includes("where uid_hash = $1")) {
-      assert.match(sql, /and kind = \$2/);
-      assert.equal(values?.[0], lookupHash("shared-uid"));
-      assert.equal(values?.[1], "Session");
-      return {
-        rows: [
-          {
-            id: "Session:session-1",
-            kind: "Session",
-            grant_id_hash: null,
-            uid_hash: lookupHash("shared-uid"),
-            user_code_hash: null,
-            payload: encryptedPayload,
-            expires_at: new Date(Date.now() + 60_000),
-            consumed_at: null,
-            created_at: new Date(),
-          },
-        ],
-      };
-    }
-    return { rows: [] };
+    if (!sql.includes("where uid_hash = $1")) return { rows: [] };
+    assert.match(sql, /and kind = \$2/);
+    assert.equal(values?.[0], hash("shared-uid"));
+    assert.equal(values?.[1], "Session");
+    return {
+      rows: [
+        row({
+          id: "Session:session-1",
+          kind: "Session",
+          uid_hash: hash("shared-uid"),
+          payload,
+        }),
+      ],
+    };
   });
-  const repository = createRepository(pool);
-
-  const artifact = await repository.findArtifactByUid("shared-uid", "Session");
-
-  assert.equal(artifact?.["value"], "session-payload");
+  assert.equal(
+    (await createRepo(pool).findArtifactByUid("shared-uid", "Session"))?.[
+      "value"
+    ],
+    "session-payload",
+  );
 });
 
 test("findArtifactByUid applies kind filter in memory mode", async () => {
-  const repository = createInMemoryRepository();
-  await repository.upsertArtifact(
+  const repo = createRepo();
+  await repo.upsertArtifact(
     "AuthorizationCode:code-1",
     "AuthorizationCode",
-    {
-      uid: "shared-uid",
-      value: "code-payload",
-    },
+    { uid: "shared-uid", value: "code-payload" },
     120,
   );
-  await repository.upsertArtifact(
+  await repo.upsertArtifact(
     "Session:session-1",
     "Session",
-    {
-      uid: "shared-uid",
-      value: "session-payload",
-    },
+    { uid: "shared-uid", value: "session-payload" },
     120,
   );
-
   assert.equal(
-    (await repository.findArtifactByUid("shared-uid", "AuthorizationCode"))?.[
+    (await repo.findArtifactByUid("shared-uid", "AuthorizationCode"))?.[
       "value"
     ],
     "code-payload",
   );
   assert.equal(
-    (await repository.findArtifactByUid("shared-uid", "Session"))?.["value"],
+    (await repo.findArtifactByUid("shared-uid", "Session"))?.["value"],
     "session-payload",
   );
 });
 
 test("consumeArtifact allows only one consumer in memory mode", async () => {
-  const repository = createInMemoryRepository();
-  await repository.upsertArtifact(
+  const repo = createRepo();
+  await repo.upsertArtifact(
     "AuthorizationCode:single-use",
     "AuthorizationCode",
     { value: "code" },
     120,
   );
-
   const attempts = await Promise.allSettled(
     Array.from({ length: 20 }, () =>
-      repository.consumeArtifact("AuthorizationCode:single-use"),
+      repo.consumeArtifact("AuthorizationCode:single-use"),
     ),
   );
-
-  assert.equal(
-    attempts.filter((attempt) => attempt.status === "fulfilled").length,
-    1,
-  );
-  assert.equal(
-    attempts.filter((attempt) => attempt.status === "rejected").length,
-    19,
-  );
+  assert.equal(attempts.filter((a) => a.status === "fulfilled").length, 1);
+  assert.equal(attempts.filter((a) => a.status === "rejected").length, 19);
 });
 
 test("consumeArtifact rejects when the database update loses the race", async () => {
   const pool = new FakePool((sql) => ({
     rowCount: sql.includes("update oidc_artifacts") ? 0 : 1,
   }));
-  const repository = createRepository(pool);
-
   await assert.rejects(
-    repository.consumeArtifact("RefreshToken:already-consumed"),
-    (error: unknown) =>
-      error instanceof Error && error.message === "invalid_grant",
+    createRepo(pool).consumeArtifact("RefreshToken:already-consumed"),
+    isInvalidGrant,
   );
 });
 
 test("email verification counts concurrent attempts atomically", async () => {
-  const repository = createInMemoryRepository();
-  await repository.saveInteractionLogin("interaction-1", {
-    principal: {
-      subjectId: "subject-1",
-      schoolUid: "student-1",
-      school: "cqut",
-      studentStatus: "active",
-      identitySource: "mock",
-      identityKey: "mock:student-1",
-      emailVerified: false,
-      preferredUsername: "student-1",
-    },
-    authTime: 1,
-    emailVerification: {
-      email: "target@example.com",
-      codeHash: "correct-hash",
-      expiresAt: 10_000,
-      attempts: 0,
-      nextResendAt: 2_000,
-    },
-  });
-
+  const repo = createRepo();
+  await repo.saveInteractionLogin("interaction-1", pendingLogin("1"));
   const attempts = await Promise.all(
     Array.from({ length: 20 }, () =>
-      repository.verifyInteractionEmailCode(
+      repo.verifyInteractionEmailCode(
         "interaction-1",
         "correct-hash",
         "wrong-hash",
@@ -385,51 +263,21 @@ test("email verification counts concurrent attempts atomically", async () => {
       ),
     ),
   );
-
+  assert.equal(attempts.filter((a) => a.status === "incorrect").length, 4);
+  assert.equal(attempts.filter((a) => a.status === "locked").length, 1);
+  assert.equal(attempts.filter((a) => a.status === "missing").length, 15);
   assert.equal(
-    attempts.filter((attempt) => attempt.status === "incorrect").length,
-    4,
-  );
-  assert.equal(
-    attempts.filter((attempt) => attempt.status === "locked").length,
-    1,
-  );
-  assert.equal(
-    attempts.filter((attempt) => attempt.status === "missing").length,
-    15,
-  );
-  assert.equal(
-    (await repository.getInteractionLogin("interaction-1"))?.emailVerification,
+    (await repo.getInteractionLogin("interaction-1"))?.emailVerification,
     undefined,
   );
 });
 
 test("email verification accepts a concurrent correct code only once", async () => {
-  const repository = createInMemoryRepository();
-  await repository.saveInteractionLogin("interaction-2", {
-    principal: {
-      subjectId: "subject-2",
-      schoolUid: "student-2",
-      school: "cqut",
-      studentStatus: "active",
-      identitySource: "mock",
-      identityKey: "mock:student-2",
-      emailVerified: false,
-      preferredUsername: "student-2",
-    },
-    authTime: 1,
-    emailVerification: {
-      email: "target@example.com",
-      codeHash: "correct-hash",
-      expiresAt: 10_000,
-      attempts: 0,
-      nextResendAt: 2_000,
-    },
-  });
-
+  const repo = createRepo();
+  await repo.saveInteractionLogin("interaction-2", pendingLogin("2"));
   const attempts = await Promise.all(
     Array.from({ length: 20 }, () =>
-      repository.verifyInteractionEmailCode(
+      repo.verifyInteractionEmailCode(
         "interaction-2",
         "correct-hash",
         "correct-hash",
@@ -438,97 +286,64 @@ test("email verification accepts a concurrent correct code only once", async () 
       ),
     ),
   );
-
-  assert.equal(
-    attempts.filter((attempt) => attempt.status === "verified").length,
-    1,
-  );
-  assert.equal(
-    attempts.filter((attempt) => attempt.status === "missing").length,
-    19,
-  );
+  assert.equal(attempts.filter((a) => a.status === "verified").length, 1);
+  assert.equal(attempts.filter((a) => a.status === "missing").length, 19);
 });
 
 test("upsertArtifact preserves consumed_at on re-upsert", async () => {
-  const repository = createInMemoryRepository();
-  await repository.upsertArtifact(
+  const repo = createRepo();
+  await repo.upsertArtifact(
     "AuthorizationCode:replay",
     "AuthorizationCode",
     { value: "code" },
     120,
   );
-  await repository.consumeArtifact("AuthorizationCode:replay");
-  await repository.upsertArtifact(
+  await repo.consumeArtifact("AuthorizationCode:replay");
+  await repo.upsertArtifact(
     "AuthorizationCode:replay",
     "AuthorizationCode",
     { value: "code" },
     120,
   );
-
   await assert.rejects(
-    repository.consumeArtifact("AuthorizationCode:replay"),
-    (error: unknown) =>
-      error instanceof Error && error.message === "invalid_grant",
+    repo.consumeArtifact("AuthorizationCode:replay"),
+    isInvalidGrant,
   );
 });
 
 test("login gate admits exactly one concurrent holder in memory mode", async () => {
-  const repository = createInMemoryRepository();
-
+  const repo = createRepo();
   const attempts = await Promise.all(
     Array.from({ length: 20 }, () =>
-      repository.tryAcquireLoginGate("interaction-gate-1", 30),
+      repo.tryAcquireLoginGate("interaction-gate-1", 30),
     ),
   );
-
-  assert.equal(
-    attempts.filter((acquired) => acquired).length,
-    1,
-    "exactly one concurrent request should hold the gate",
-  );
-  await repository.releaseLoginGate("interaction-gate-1");
-  assert.equal(
-    await repository.tryAcquireLoginGate("interaction-gate-1", 30),
-    true,
-  );
+  assert.equal(attempts.filter(Boolean).length, 1);
+  await repo.releaseLoginGate("interaction-gate-1");
+  assert.equal(await repo.tryAcquireLoginGate("interaction-gate-1", 30), true);
 });
 
 test("login gate is exclusive and releasable in database mode", async () => {
-  const gateHeld = new Map<string, boolean>();
+  let held = false;
   const pool = new FakePool((sql) => {
-    if (sql.includes("begin") || sql.includes("commit")) {
-      return {};
-    }
     if (sql.includes("for update")) {
       return {
-        rows: gateHeld.get("interaction-gate-2")
-          ? [{ id: "interaction_login_gate:interaction-gate-2" }]
-          : [],
+        rows: held ? [{ id: "interaction_login_gate:interaction-gate-2" }] : [],
       };
     }
     if (sql.includes("insert into oidc_artifacts")) {
-      gateHeld.set("interaction-gate-2", true);
+      held = true;
       return { rowCount: 1 };
     }
     if (sql.includes("delete from oidc_artifacts")) {
-      gateHeld.set("interaction-gate-2", false);
+      held = false;
       return { rowCount: 1 };
     }
     return {};
   });
-  const repository = createRepository(pool);
-
-  assert.equal(
-    await repository.tryAcquireLoginGate("interaction-gate-2", 30),
-    true,
-  );
-  assert.equal(
-    await repository.tryAcquireLoginGate("interaction-gate-2", 30),
-    false,
-  );
-  await repository.releaseLoginGate("interaction-gate-2");
-  assert.equal(
-    await repository.tryAcquireLoginGate("interaction-gate-2", 30),
-    true,
-  );
+  const repo = createRepo(pool);
+  assert.equal(await repo.tryAcquireLoginGate("interaction-gate-2", 30), true);
+  assert.equal(await repo.tryAcquireLoginGate("interaction-gate-2", 30), false);
+  await repo.releaseLoginGate("interaction-gate-2");
+  assert.equal(await repo.tryAcquireLoginGate("interaction-gate-2", 30), true);
 });

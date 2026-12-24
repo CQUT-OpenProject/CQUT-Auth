@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vite-plus/test";
 import { InteractiveAuthenticatorService } from "./interactive-authenticator.service.js";
-import type { IdentityStore } from "../store.js";
-import type { SubjectProfileRecord } from "../types.js";
+import type { IdentityStore, SubjectProfileRecord } from "../types.js";
 
 class MemoryIdentityStore implements Partial<IdentityStore> {
   private readonly profiles = new Map<string, SubjectProfileRecord>();

@@ -1,35 +1,33 @@
-import type { Pool, PoolClient } from "pg";
+import type { Pool } from "pg";
 import type { ArtifactPayloadCipherServiceImpl } from "./artifact-payload-cipher.service.js";
-import type {
-  InteractionEmailVerificationResult,
-  OidcArtifactRepository,
-  PendingInteractionLogin,
-} from "./contracts.js";
 import {
   buildArtifactCleanupSql,
   revocableClientArtifactKinds,
+  type InteractionEmailVerificationResult,
+  type PendingInteractionLogin,
 } from "./contracts.js";
-
-type EncryptedArtifactPayloadEnvelope = {
-  version: 1;
-  ciphertext: string;
-};
+import {
+  toIso,
+  toOptionalIso,
+  withTransaction,
+  type Queryable,
+} from "./pg-helpers.js";
 
 type ArtifactRecord = {
   id: string;
   kind: string;
   payload: Record<string, unknown>;
-  expiresAt: string | undefined;
-  consumedAt: string | undefined;
-  grantIdHash: string | undefined;
-  clientIdHash: string | undefined;
-  authorizationGeneration: number | undefined;
-  uidHash: string | undefined;
-  userCodeHash: string | undefined;
+  expiresAt?: string | undefined;
+  consumedAt?: string | undefined;
+  grantIdHash?: string | undefined;
+  clientIdHash?: string | undefined;
+  authorizationGeneration?: number | undefined;
+  uidHash?: string | undefined;
+  userCodeHash?: string | undefined;
   createdAt: string;
 };
 
-type ClientAuthorizationState = {
+type ClientAuthState = {
   lifecycleStatus: "draft" | "active" | "disabled";
   authorizationGeneration: number;
 };
@@ -38,45 +36,41 @@ const revocableKinds = new Set<string>(revocableClientArtifactKinds);
 const internalGenerationKey = "__cqutAuthorizationGeneration";
 const internalClientIdKey = "__cqutAuthorizationClientId";
 
-type OpportunisticCleanupOptions = {
-  enabled: boolean;
-  sampleRate: number;
-  batchSize: number;
-  minIntervalSeconds: number;
-};
-
 export class ArtifactAlreadyConsumedError extends Error {
   readonly status = 400;
   readonly statusCode = 400;
   readonly expose = true;
   readonly error_description = "grant request is invalid";
-
   constructor() {
     super("invalid_grant");
     this.name = "ArtifactAlreadyConsumedError";
   }
 }
 
-export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
+export class OidcArtifactRepositoryImpl {
   private readonly artifacts = new Map<string, ArtifactRecord>();
-  private readonly logger = console;
   private cleanupInFlight: Promise<void> | undefined;
   private lastCleanupAt = 0;
 
   constructor(
     private readonly poolProvider: () => Pool | undefined,
     private readonly interactionTtlSeconds: number,
-    private readonly cleanupOptions: OpportunisticCleanupOptions,
-    private readonly artifactPayloadCipherService: ArtifactPayloadCipherServiceImpl,
-    private readonly findMemoryClientAuthorizationState: (
+    private readonly cleanupOptions: {
+      enabled: boolean;
+      sampleRate: number;
+      batchSize: number;
+      minIntervalSeconds: number;
+    },
+    private readonly cipher: ArtifactPayloadCipherServiceImpl,
+    private readonly findMemoryClientState: (
       clientId: string,
-    ) => Promise<ClientAuthorizationState | null> = async () => ({
+    ) => Promise<ClientAuthState | null> = async () => ({
       lifecycleStatus: "active",
       authorizationGeneration: 1,
     }),
   ) {
     if (cleanupOptions.enabled) {
-      this.logger.warn(
+      console.warn(
         "opportunistic oidc artifact cleanup is enabled; request paths may trigger extra database deletes",
       );
     }
@@ -95,125 +89,93 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
     const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
     const clientId =
       typeof payload["clientId"] === "string" ? payload["clientId"] : undefined;
-    let resolvedGeneration = authorizationGeneration;
-    let connection: PoolClient | undefined;
-    if (clientId) {
-      if (pool && typeof pool.connect === "function") {
-        connection = await pool.connect();
-        try {
-          await connection.query("begin");
-          const state = await connection.query(
-            `select lifecycle_status, authorization_generation
-             from oidc_clients where client_id = $1 for share`,
-            [clientId],
-          );
-          if (
-            !state.rows[0] ||
-            state.rows[0]["lifecycle_status"] === "disabled"
-          ) {
-            await connection.query("rollback");
-            connection.release();
-            return;
-          }
-          resolvedGeneration ??= Number(
-            state.rows[0]["authorization_generation"],
-          );
-        } catch (error) {
-          await connection.query("rollback").catch(() => undefined);
-          connection.release();
-          throw error;
-        }
-      } else if (!pool) {
-        const state = await this.findMemoryClientAuthorizationState(clientId);
-        if (!state || state.lifecycleStatus === "disabled") return;
-        resolvedGeneration ??= state.authorizationGeneration;
-      } else {
-        resolvedGeneration ??= 1;
-      }
-    }
-    const existing = !pool ? this.artifacts.get(id) : undefined;
-    const artifact: ArtifactRecord = {
+    const hashField = (k: string) =>
+      typeof payload[k] === "string"
+        ? this.cipher.hashLookupValue(payload[k])
+        : undefined;
+    const build = (
+      gen: number | undefined,
+      consumedAt?: string,
+    ): ArtifactRecord => ({
       id,
       kind,
       payload,
       expiresAt,
-      consumedAt: existing?.consumedAt,
-      grantIdHash:
-        typeof payload["grantId"] === "string"
-          ? this.computeLookupHash(payload["grantId"])
-          : undefined,
-      clientIdHash: clientId ? this.computeLookupHash(clientId) : undefined,
-      authorizationGeneration: resolvedGeneration,
-      uidHash:
-        typeof payload["uid"] === "string"
-          ? this.computeLookupHash(payload["uid"])
-          : undefined,
-      userCodeHash:
-        typeof payload["userCode"] === "string"
-          ? this.computeLookupHash(payload["userCode"])
-          : undefined,
+      consumedAt,
+      grantIdHash: hashField("grantId"),
+      clientIdHash: clientId
+        ? this.cipher.hashLookupValue(clientId)
+        : undefined,
+      authorizationGeneration: gen,
+      uidHash: hashField("uid"),
+      userCodeHash: hashField("userCode"),
       createdAt: now,
-    };
+    });
+
     if (!pool) {
-      this.artifacts.set(id, artifact);
+      let gen = authorizationGeneration;
+      if (clientId) {
+        const state = await this.findMemoryClientState(clientId);
+        if (!state || state.lifecycleStatus === "disabled") return;
+        gen ??= state.authorizationGeneration;
+      }
+      this.artifacts.set(id, build(gen, this.artifacts.get(id)?.consumedAt));
       return;
     }
-    try {
-      const encryptedPayload = await this.encryptPayload(payload);
-      await (connection ?? pool).query(
-        `
-      insert into oidc_artifacts (
-        id,
-        kind,
-        grant_id_hash,
-        client_id_hash,
-        authorization_generation,
-        uid_hash,
-        user_code_hash,
-        payload,
-        expires_at,
-        consumed_at,
-        created_at
-      )
-      values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::timestamptz, $10::timestamptz, $11::timestamptz)
-      on conflict (id) do update
-      set kind = excluded.kind,
-          grant_id_hash = excluded.grant_id_hash,
-          client_id_hash = excluded.client_id_hash,
-          authorization_generation = excluded.authorization_generation,
-          uid_hash = excluded.uid_hash,
-          user_code_hash = excluded.user_code_hash,
-          payload = excluded.payload,
-          expires_at = excluded.expires_at,
-          consumed_at = coalesce(oidc_artifacts.consumed_at, excluded.consumed_at)
-      `,
+
+    const writePg = async (q: Queryable, gen: number | undefined) => {
+      const a = build(gen);
+      await q.query(
+        `insert into oidc_artifacts (id, kind, grant_id_hash, client_id_hash, authorization_generation,
+           uid_hash, user_code_hash, payload, expires_at, consumed_at, created_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::timestamptz,$10::timestamptz,$11::timestamptz)
+         on conflict (id) do update set kind=excluded.kind, grant_id_hash=excluded.grant_id_hash,
+           client_id_hash=excluded.client_id_hash, authorization_generation=excluded.authorization_generation,
+           uid_hash=excluded.uid_hash, user_code_hash=excluded.user_code_hash, payload=excluded.payload,
+           expires_at=excluded.expires_at, consumed_at=coalesce(oidc_artifacts.consumed_at, excluded.consumed_at)`,
         [
-          artifact.id,
-          artifact.kind,
-          artifact.grantIdHash ?? null,
-          artifact.clientIdHash ?? null,
-          artifact.authorizationGeneration ?? null,
-          artifact.uidHash ?? null,
-          artifact.userCodeHash ?? null,
-          JSON.stringify(encryptedPayload),
-          artifact.expiresAt ?? null,
-          artifact.consumedAt ?? null,
-          artifact.createdAt,
+          a.id,
+          a.kind,
+          a.grantIdHash ?? null,
+          a.clientIdHash ?? null,
+          a.authorizationGeneration ?? null,
+          a.uidHash ?? null,
+          a.userCodeHash ?? null,
+          JSON.stringify(await this.encryptPayload(payload)),
+          a.expiresAt ?? null,
+          a.consumedAt ?? null,
+          a.createdAt,
         ],
       );
-      if (connection) await connection.query("commit");
-    } catch (error) {
-      if (connection) await connection.query("rollback");
-      throw error;
-    } finally {
-      connection?.release();
+    };
+
+    if (clientId && typeof pool.connect === "function") {
+      await withTransaction(pool, async (conn, rollback) => {
+        const row = (
+          await conn.query(
+            "select lifecycle_status, authorization_generation from oidc_clients where client_id=$1 for share",
+            [clientId],
+          )
+        ).rows[0];
+        if (!row || row["lifecycle_status"] === "disabled") {
+          await rollback();
+          return;
+        }
+        await writePg(
+          conn,
+          authorizationGeneration ?? Number(row["authorization_generation"]),
+        );
+      });
+      return;
     }
+    await writePg(
+      pool,
+      clientId ? (authorizationGeneration ?? 1) : authorizationGeneration,
+    );
   }
 
-  async findArtifact(id: string): Promise<Record<string, unknown> | undefined> {
-    this.maybeCleanupExpiredArtifacts();
-    const record = await this.readArtifactById(id);
-    return record ? await this.mapArtifactPayload(record) : undefined;
+  findArtifact(id: string): Promise<Record<string, unknown> | undefined> {
+    return this.findByColumn("id", id);
   }
 
   async destroyArtifact(id: string): Promise<void> {
@@ -222,7 +184,7 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
       this.artifacts.delete(id);
       return;
     }
-    await pool.query("delete from oidc_artifacts where id = $1", [id]);
+    await pool.query("delete from oidc_artifacts where id=$1", [id]);
   }
 
   async consumeArtifact(id: string): Promise<void> {
@@ -234,80 +196,67 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
       record.consumedAt = new Date().toISOString();
       return;
     }
-    const result = await pool.query(
-      "update oidc_artifacts set consumed_at = now() where id = $1 and consumed_at is null",
+    const res = await pool.query(
+      "update oidc_artifacts set consumed_at=now() where id=$1 and consumed_at is null",
       [id],
     );
-    if (result.rowCount !== 1) throw new ArtifactAlreadyConsumedError();
+    if (res.rowCount !== 1) throw new ArtifactAlreadyConsumedError();
   }
 
-  async findArtifactByUid(
+  findArtifactByUid(
     uid: string,
     kind?: string,
   ): Promise<Record<string, unknown> | undefined> {
-    this.maybeCleanupExpiredArtifacts();
-    const record = await this.readArtifactByColumn(
+    return this.findByColumn(
       "uid_hash",
-      this.computeLookupHash(uid),
+      this.cipher.hashLookupValue(uid),
       kind,
     );
-    return record ? await this.mapArtifactPayload(record) : undefined;
   }
 
-  async findArtifactByUserCode(
+  findArtifactByUserCode(
     userCode: string,
   ): Promise<Record<string, unknown> | undefined> {
-    this.maybeCleanupExpiredArtifacts();
-    const record = await this.readArtifactByColumn(
+    return this.findByColumn(
       "user_code_hash",
-      this.computeLookupHash(userCode),
+      this.cipher.hashLookupValue(userCode),
     );
-    return record ? await this.mapArtifactPayload(record) : undefined;
   }
 
   async revokeArtifactsByGrantId(grantId: string): Promise<void> {
     const pool = this.poolProvider();
-    const grantIdHash = this.computeLookupHash(grantId);
+    const hash = this.cipher.hashLookupValue(grantId);
     if (!pool) {
-      for (const [id, artifact] of this.artifacts.entries()) {
-        if (artifact.grantIdHash === grantIdHash) {
-          this.artifacts.delete(id);
-        }
-      }
+      for (const [id, a] of this.artifacts)
+        if (a.grantIdHash === hash) this.artifacts.delete(id);
       return;
     }
-    await pool.query("delete from oidc_artifacts where grant_id_hash = $1", [
-      grantIdHash,
+    await pool.query("delete from oidc_artifacts where grant_id_hash=$1", [
+      hash,
     ]);
   }
 
   async revokeArtifactsByClientId(clientId: string): Promise<void> {
     const pool = this.poolProvider();
-    const clientIdHash = this.computeLookupHash(clientId);
+    const hash = this.cipher.hashLookupValue(clientId);
     if (!pool) {
-      for (const [id, artifact] of this.artifacts.entries()) {
-        if (
-          artifact.clientIdHash === clientIdHash &&
-          revocableKinds.has(artifact.kind)
-        ) {
+      for (const [id, a] of this.artifacts) {
+        if (a.clientIdHash === hash && revocableKinds.has(a.kind))
           this.artifacts.delete(id);
-        }
       }
       return;
     }
     await pool.query(
-      `delete from oidc_artifacts
-       where client_id_hash = $1
-         and kind = any($2::text[])`,
-      [clientIdHash, [...revocableKinds]],
+      "delete from oidc_artifacts where client_id_hash=$1 and kind = any($2::text[])",
+      [hash, [...revocableKinds]],
     );
   }
 
-  async saveInteractionLogin(
+  saveInteractionLogin(
     uid: string,
     value: PendingInteractionLogin,
   ): Promise<void> {
-    await this.upsertArtifact(
+    return this.upsertArtifact(
       `interaction_login:${uid}`,
       "InteractionLogin",
       value as unknown as Record<string, unknown>,
@@ -318,8 +267,9 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
   async getInteractionLogin(
     uid: string,
   ): Promise<PendingInteractionLogin | undefined> {
-    const payload = await this.findArtifact(`interaction_login:${uid}`);
-    return payload as PendingInteractionLogin | undefined;
+    return (await this.findArtifact(`interaction_login:${uid}`)) as
+      | PendingInteractionLogin
+      | undefined;
   }
 
   async verifyInteractionEmailCode(
@@ -333,32 +283,26 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
     const pool = this.poolProvider();
     if (!pool) {
       const record = this.artifacts.get(id);
-      if (!record || this.isExpired(record)) return { status: "missing" };
-      return this.applyEmailVerificationAttempt(
-        record,
-        expectedCodeHash,
-        inputCodeHash,
-        now,
-        maxAttempts,
-      );
+      return !record || this.isExpired(record)
+        ? { status: "missing" }
+        : applyEmailAttempt(
+            record,
+            expectedCodeHash,
+            inputCodeHash,
+            now,
+            maxAttempts,
+          );
     }
-
-    const connection = await pool.connect();
-    try {
-      await connection.query("begin");
-      const selected = await connection.query(
-        `select * from oidc_artifacts
-         where id = $1
-           and (expires_at is null or expires_at > now())
-         for update`,
-        [id],
-      );
-      const record = await this.mapArtifactRow(selected.rows[0]);
-      if (!record) {
-        await connection.query("commit");
-        return { status: "missing" };
-      }
-      const result = this.applyEmailVerificationAttempt(
+    return withTransaction(pool, async (conn) => {
+      const row = (
+        await conn.query(
+          "select * from oidc_artifacts where id=$1 and (expires_at is null or expires_at > now()) for update",
+          [id],
+        )
+      ).rows[0];
+      const record = await this.mapArtifactRow(row);
+      if (!record) return { status: "missing" };
+      const result = applyEmailAttempt(
         record,
         expectedCodeHash,
         inputCodeHash,
@@ -366,23 +310,17 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
         maxAttempts,
       );
       if (result.status !== "stale" && result.status !== "missing") {
-        await connection.query(
-          "update oidc_artifacts set payload = $2::jsonb where id = $1",
+        await conn.query(
+          "update oidc_artifacts set payload=$2::jsonb where id=$1",
           [id, JSON.stringify(await this.encryptPayload(record.payload))],
         );
       }
-      await connection.query("commit");
       return result;
-    } catch (error) {
-      await connection.query("rollback").catch(() => undefined);
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
   }
 
-  async deleteInteractionLogin(uid: string): Promise<void> {
-    await this.destroyArtifact(`interaction_login:${uid}`);
+  deleteInteractionLogin(uid: string): Promise<void> {
+    return this.destroyArtifact(`interaction_login:${uid}`);
   }
 
   async tryAcquireLoginGate(uid: string, ttlSeconds: number): Promise<boolean> {
@@ -390,179 +328,91 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
     const pool = this.poolProvider();
     if (!pool) {
       const existing = this.artifacts.get(id);
-      if (existing && !this.isExpired(existing)) {
-        return false;
-      }
+      if (existing && !this.isExpired(existing)) return false;
       this.artifacts.set(id, {
         id,
         kind: "InteractionLoginGate",
         payload: {},
         expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
-        consumedAt: undefined,
-        grantIdHash: undefined,
-        clientIdHash: undefined,
-        authorizationGeneration: undefined,
-        uidHash: undefined,
-        userCodeHash: undefined,
         createdAt: new Date().toISOString(),
       });
       return true;
     }
-    const connection = await pool.connect();
-    try {
-      await connection.query("begin");
-      const selected = await connection.query(
-        `select id from oidc_artifacts
-         where id = $1
-           and (expires_at is null or expires_at > now())
-         for update`,
+    return withTransaction(pool, async (conn) => {
+      const sel = await conn.query(
+        "select id from oidc_artifacts where id=$1 and (expires_at is null or expires_at > now()) for update",
         [id],
       );
-      if (selected.rows[0]) {
-        await connection.query("commit");
-        return false;
-      }
-      await connection.query(
-        `insert into oidc_artifacts (id, kind, payload, expires_at)
-         values ($1, 'InteractionLoginGate', '{}'::jsonb, now() + make_interval(secs => $2))`,
+      if (sel.rows[0]) return false;
+      await conn.query(
+        "insert into oidc_artifacts (id, kind, payload, expires_at) values ($1, 'InteractionLoginGate', '{}'::jsonb, now() + make_interval(secs => $2))",
         [id, ttlSeconds],
       );
-      await connection.query("commit");
       return true;
-    } catch (error) {
-      await connection.query("rollback").catch(() => undefined);
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
   }
 
-  async releaseLoginGate(uid: string): Promise<void> {
-    await this.destroyArtifact(`interaction_login_gate:${uid}`);
+  releaseLoginGate(uid: string): Promise<void> {
+    return this.destroyArtifact(`interaction_login_gate:${uid}`);
+  }
+
+  private async findByColumn(
+    column: "id" | "uid_hash" | "user_code_hash",
+    value: string,
+    kind?: string,
+  ): Promise<Record<string, unknown> | undefined> {
+    this.maybeCleanupExpiredArtifacts();
+    const pool = this.poolProvider();
+    let record: ArtifactRecord | null;
+    if (!pool) {
+      const found =
+        column === "id"
+          ? this.artifacts.get(value)
+          : [...this.artifacts.values()].find(
+              (c) =>
+                c[column === "uid_hash" ? "uidHash" : "userCodeHash"] ===
+                  value &&
+                (kind === undefined || c.kind === kind),
+            );
+      record = found && !this.isExpired(found) ? found : null;
+    } else {
+      const res = await pool.query(
+        `select * from oidc_artifacts where ${column} = $1 ${kind === undefined ? "" : "and kind = $2"}
+           and (expires_at is null or expires_at > now()) limit 1`,
+        kind === undefined ? [value] : [value, kind],
+      );
+      record = await this.mapArtifactRow(res.rows[0]);
+    }
+    return record ? this.mapArtifactPayload(record) : undefined;
   }
 
   private isExpired(record: ArtifactRecord): boolean {
-    if (
-      record.expiresAt &&
-      new Date(record.expiresAt).getTime() <= Date.now()
-    ) {
+    if (record.expiresAt && Date.parse(record.expiresAt) <= Date.now()) {
       this.artifacts.delete(record.id);
       return true;
     }
     return false;
   }
 
-  private applyEmailVerificationAttempt(
-    record: ArtifactRecord,
-    expectedCodeHash: string,
-    inputCodeHash: string,
-    now: number,
-    maxAttempts: number,
-  ): InteractionEmailVerificationResult {
-    const pending = record.payload as unknown as PendingInteractionLogin;
-    const verification = pending.emailVerification;
-    if (!verification) return { status: "missing" };
-    if (verification.codeHash !== expectedCodeHash) return { status: "stale" };
-
-    if (verification.expiresAt <= now) {
-      delete pending.emailVerification;
-      return { status: "expired", email: verification.email };
-    }
-    if (verification.attempts >= maxAttempts) {
-      delete pending.emailVerification;
-      return { status: "locked", email: verification.email };
-    }
-    if (verification.codeHash === inputCodeHash) {
-      delete pending.emailVerification;
-      return { status: "verified", email: verification.email, pending };
-    }
-
-    verification.attempts += 1;
-    const attemptsRemaining = maxAttempts - verification.attempts;
-    if (attemptsRemaining === 0) {
-      delete pending.emailVerification;
-      return { status: "locked", email: verification.email };
-    }
-    return {
-      status: "incorrect",
-      email: verification.email,
-      nextResendAt: verification.nextResendAt,
-      attemptsRemaining,
-    };
-  }
-
-  private async readArtifactById(id: string): Promise<ArtifactRecord | null> {
-    const pool = this.poolProvider();
-    if (!pool) {
-      const record = this.artifacts.get(id);
-      if (!record) {
-        return null;
-      }
-      if (this.isExpired(record)) {
-        return null;
-      }
-      return record;
-    }
-    const result = await pool.query(
-      `
-      select * from oidc_artifacts
-      where id = $1
-        and (expires_at is null or expires_at > now())
-      limit 1
-      `,
-      [id],
-    );
-    return await this.mapArtifactRow(result.rows[0]);
-  }
-
-  private async readArtifactByColumn(
-    column: "uid_hash" | "user_code_hash",
-    value: string,
-    kind?: string,
-  ): Promise<ArtifactRecord | null> {
-    const pool = this.poolProvider();
-    if (!pool) {
-      const record = [...this.artifacts.values()].find(
-        (candidate) =>
-          candidate[column === "uid_hash" ? "uidHash" : "userCodeHash"] ===
-            value &&
-          (kind === undefined || candidate.kind === kind),
-      );
-      if (!record) {
-        return null;
-      }
-      if (this.isExpired(record)) {
-        return null;
-      }
-      return record;
-    }
-    const values = kind === undefined ? [value] : [value, kind];
-    const kindFilter = kind === undefined ? "" : "and kind = $2";
-    const result = await pool.query(
-      `
-      select * from oidc_artifacts
-      where ${column} = $1
-        ${kindFilter}
-        and (expires_at is null or expires_at > now())
-      limit 1
-      `,
-      values,
-    );
-    return await this.mapArtifactRow(result.rows[0]);
-  }
-
   private async mapArtifactRow(
     row: Record<string, unknown> | undefined,
   ): Promise<ArtifactRecord | null> {
-    if (!row) {
-      return null;
-    }
+    if (!row) return null;
     const id = String(row["id"]);
     let payload: Record<string, unknown>;
     try {
-      payload = await this.decryptPayloadEnvelope(row["payload"]);
+      const env = row["payload"] as Record<string, unknown> | null;
+      if (
+        !env ||
+        typeof env !== "object" ||
+        env["version"] !== 1 ||
+        typeof env["ciphertext"] !== "string"
+      ) {
+        throw new Error("invalid payload envelope");
+      }
+      payload = await this.cipher.decryptPayload(env["ciphertext"]);
     } catch (error) {
-      this.logger.warn(
+      console.warn(
         `oidc artifact payload decrypt failed for ${id}: ${error instanceof Error ? error.message : "unknown error"}`,
       );
       return null;
@@ -579,51 +429,17 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
       uidHash: (row["uid_hash"] as string | null) ?? undefined,
       userCodeHash: (row["user_code_hash"] as string | null) ?? undefined,
       payload,
-      expiresAt: row["expires_at"]
-        ? (row["expires_at"] as Date).toISOString()
-        : undefined,
-      consumedAt: row["consumed_at"]
-        ? (row["consumed_at"] as Date).toISOString()
-        : undefined,
-      createdAt: (row["created_at"] as Date).toISOString(),
+      expiresAt: toOptionalIso(row["expires_at"]),
+      consumedAt: toOptionalIso(row["consumed_at"]),
+      createdAt: toIso(row["created_at"]),
     };
   }
 
-  private computeLookupHash(value: string): string {
-    return this.artifactPayloadCipherService.hashLookupValue(value);
-  }
-
-  private async encryptPayload(
-    payload: Record<string, unknown>,
-  ): Promise<EncryptedArtifactPayloadEnvelope> {
+  private async encryptPayload(payload: Record<string, unknown>) {
     return {
-      version: 1,
-      ciphertext:
-        await this.artifactPayloadCipherService.encryptPayload(payload),
+      version: 1 as const,
+      ciphertext: await this.cipher.encryptPayload(payload),
     };
-  }
-
-  private async decryptPayloadEnvelope(
-    payload: unknown,
-  ): Promise<Record<string, unknown>> {
-    if (!this.isEncryptedPayloadEnvelope(payload)) {
-      throw new Error("invalid payload envelope");
-    }
-    return await this.artifactPayloadCipherService.decryptPayload(
-      payload.ciphertext,
-    );
-  }
-
-  private isEncryptedPayloadEnvelope(
-    payload: unknown,
-  ): payload is EncryptedArtifactPayloadEnvelope {
-    if (!payload || typeof payload !== "object") {
-      return false;
-    }
-    const candidate = payload as Record<string, unknown>;
-    return (
-      candidate["version"] === 1 && typeof candidate["ciphertext"] === "string"
-    );
   }
 
   private async mapArtifactPayload(
@@ -638,7 +454,7 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
       record.authorizationGeneration !== undefined &&
       revocableKinds.has(record.kind)
     ) {
-      const state = await this.findClientAuthorizationState(clientId);
+      const state = await this.findClientState(clientId);
       if (
         !state ||
         state.lifecycleStatus === "disabled" ||
@@ -656,72 +472,99 @@ export class OidcArtifactRepositoryImpl implements OidcArtifactRepository {
           }
         : {}),
       ...(record.consumedAt
-        ? {
-            consumed: Math.floor(new Date(record.consumedAt).getTime() / 1000),
-          }
+        ? { consumed: Math.floor(Date.parse(record.consumedAt) / 1000) }
         : {}),
     };
   }
 
-  private async findClientAuthorizationState(
+  private async findClientState(
     clientId: string,
-  ): Promise<ClientAuthorizationState | null> {
+  ): Promise<ClientAuthState | null> {
     const pool = this.poolProvider();
-    if (!pool) return this.findMemoryClientAuthorizationState(clientId);
-    const result = await pool.query(
-      `select lifecycle_status, authorization_generation
-       from oidc_clients where client_id = $1`,
-      [clientId],
-    );
-    if (!result.rows[0]) return null;
-    return {
-      lifecycleStatus: result.rows[0]["lifecycle_status"],
-      authorizationGeneration: Number(
-        result.rows[0]["authorization_generation"],
-      ),
-    };
+    if (!pool) return this.findMemoryClientState(clientId);
+    const row = (
+      await pool.query(
+        "select lifecycle_status, authorization_generation from oidc_clients where client_id=$1",
+        [clientId],
+      )
+    ).rows[0];
+    return row
+      ? {
+          lifecycleStatus: row["lifecycle_status"],
+          authorizationGeneration: Number(row["authorization_generation"]),
+        }
+      : null;
   }
 
   private maybeCleanupExpiredArtifacts() {
-    if (!this.cleanupOptions.enabled) {
+    if (
+      !this.cleanupOptions.enabled ||
+      this.cleanupInFlight ||
+      Math.random() > this.cleanupOptions.sampleRate
+    )
       return;
-    }
-    if (this.cleanupInFlight) {
-      return;
-    }
-    if (Math.random() > this.cleanupOptions.sampleRate) {
-      return;
-    }
     const now = Date.now();
     if (
       now - this.lastCleanupAt <
       this.cleanupOptions.minIntervalSeconds * 1000
-    ) {
+    )
       return;
-    }
     this.lastCleanupAt = now;
     const pool = this.poolProvider();
     if (!pool) {
-      for (const [id, artifact] of this.artifacts) {
-        if (
-          artifact.expiresAt &&
-          new Date(artifact.expiresAt).getTime() <= now
-        ) {
+      for (const [id, a] of this.artifacts) {
+        if (a.expiresAt && Date.parse(a.expiresAt) <= now)
           this.artifacts.delete(id);
-        }
       }
       return;
     }
     this.cleanupInFlight = pool
       .query(buildArtifactCleanupSql("$1"), [this.cleanupOptions.batchSize])
       .then(() => undefined)
-      .catch((error) => {
-        this.logger.warn(
+      .catch((error) =>
+        console.warn(
           `opportunistic oidc artifact cleanup failed: ${error instanceof Error ? error.message : "unknown error"}`,
-        );
-      })
+        ),
+      )
       .finally(() => {
         this.cleanupInFlight = undefined;
       });
   }
+}
+
+function applyEmailAttempt(
+  record: ArtifactRecord,
+  expectedCodeHash: string,
+  inputCodeHash: string,
+  now: number,
+  maxAttempts: number,
+): InteractionEmailVerificationResult {
+  const pending = record.payload as unknown as PendingInteractionLogin;
+  const v = pending.emailVerification;
+  if (!v) return { status: "missing" };
+  if (v.codeHash !== expectedCodeHash) return { status: "stale" };
+  const { email } = v;
+  if (v.expiresAt <= now) {
+    delete pending.emailVerification;
+    return { status: "expired", email };
+  }
+  if (v.attempts >= maxAttempts) {
+    delete pending.emailVerification;
+    return { status: "locked", email };
+  }
+  if (v.codeHash === inputCodeHash) {
+    delete pending.emailVerification;
+    return { status: "verified", email, pending };
+  }
+  const attemptsRemaining = maxAttempts - ++v.attempts;
+  if (attemptsRemaining === 0) {
+    delete pending.emailVerification;
+    return { status: "locked", email };
+  }
+  return {
+    status: "incorrect",
+    email,
+    nextResendAt: v.nextResendAt,
+    attemptsRemaining,
+  };
 }

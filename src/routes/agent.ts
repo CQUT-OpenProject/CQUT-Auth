@@ -1,48 +1,36 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import express from "express";
-import type { NextFunction, Request, Response, Router } from "express";
-import type { StaticConfig } from "../config.js";
-import type { AuthenticatedPrincipal } from "../identity/index.js";
-import type { InteractiveAuthenticatorService } from "../identity/index.js";
+import express, { type Request, type Router } from "express";
 import { authenticateAgentRequest } from "../agent/agent-auth.js";
-import type { PersistenceModules } from "../persistence/persistence.js";
+import type { StaticConfig } from "../config.js";
+import type {
+  AuthenticatedPrincipal,
+  InteractiveAuthenticatorService,
+} from "../identity/index.js";
 import { RateLimitService } from "../persistence/rate-limit.service.js";
-import { ManagementSessionService } from "../management/management-session.service.js";
+import { performInteractiveLogin } from "./management-login.js";
 import { registerManagementOperations } from "./management-operations.js";
 import {
-  handleInteractiveLoginOuterError,
-  performInteractiveLogin,
-} from "./management-login.js";
-import { createManagementDomainServices } from "./management-services.js";
-import {
-  handleManagementError,
+  authUserPayload,
+  createActorGuard,
+  createManagementDomainServices,
   jsonBodyErrorHandler,
-  type ManagementAuth,
+  type ManagementPersistence,
 } from "./management-shared.js";
-
-type AgentRouterServices = {
-  interactiveAuthenticator: InteractiveAuthenticatorService;
-};
 
 const agentOpenApiSpec = JSON.parse(
   readFileSync(resolve(process.cwd(), "openapi/agent.json"), "utf8"),
 ) as Record<string, unknown>;
-
 const agentInstructionsTemplate = readFileSync(
   resolve(process.cwd(), "openapi/agent-instructions.md"),
   "utf8",
 );
-
 const agentInstructionsVersion = "1.0.0";
 
 export function createAgentRouter(
   config: StaticConfig,
-  services: AgentRouterServices,
-  persistence: Pick<
-    PersistenceModules,
-    "identity" | "projects" | "clients" | "sessions" | "runtime"
-  >,
+  services: { interactiveAuthenticator: InteractiveAuthenticatorService },
+  persistence: ManagementPersistence,
   rateLimitService: RateLimitService,
   onClientsChanged: () => void,
 ): Router {
@@ -52,41 +40,53 @@ export function createAgentRouter(
     createManagementDomainServices(config, persistence);
   const corsOrigins = new Set(config.agentApiCorsOrigins);
 
+  const agentPayload = (
+    principal: AuthenticatedPrincipal,
+    isAdmin: boolean,
+    token: string,
+  ) => ({
+    accessToken: token,
+    tokenType: "Bearer",
+    expiresIn: config.sessionTtlSeconds,
+    ...authUserPayload(config, principal, isAdmin),
+  });
+
+  const withActor = createActorGuard(
+    (request) => authenticateAgentRequest(request, config, sessions, adminIds),
+    "agent login is required",
+  );
+
   router.use((request, response, next) => {
     const origin = request.get("origin");
-    if (!origin) {
-      next();
-      return;
-    }
-    response.vary("Origin");
-    if (!corsOrigins.has(origin)) {
-      next();
-      return;
-    }
-    response.setHeader("Access-Control-Allow-Origin", origin);
-    if (request.method === "OPTIONS") {
-      response.setHeader(
-        "Access-Control-Allow-Methods",
-        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-      );
-      response.setHeader(
-        "Access-Control-Allow-Headers",
-        "Authorization, Content-Type",
-      );
-      response.setHeader("Access-Control-Max-Age", "600");
-      response.status(204).end();
-      return;
+    if (origin) {
+      response.vary("Origin");
+      if (corsOrigins.has(origin)) {
+        response.setHeader("Access-Control-Allow-Origin", origin);
+        if (request.method === "OPTIONS") {
+          response.setHeader(
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+          );
+          response.setHeader(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type",
+          );
+          response.setHeader("Access-Control-Max-Age", "600");
+          response.status(204).end();
+          return;
+        }
+      }
     }
     next();
   });
 
-  router.use((_request, response, next) => {
-    response.setHeader("Cache-Control", "no-store");
+  router.use((_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
     next();
   });
 
-  router.get("/openapi.json", (_request, response) => {
-    response.json(agentOpenApiSpec);
+  router.get("/openapi.json", (_req, res) => {
+    res.json(agentOpenApiSpec);
   });
 
   router.get("/instructions", (request, response) => {
@@ -114,8 +114,7 @@ export function createAgentRouter(
         async (principal) => {
           const session = await sessions.create(principal.subjectId);
           response.json(
-            agentLoginPayload(
-              config,
+            agentPayload(
               principal,
               adminIds.has(principal.subjectId),
               session.token,
@@ -124,48 +123,23 @@ export function createAgentRouter(
         },
       );
     } catch (error) {
-      handleInteractiveLoginOuterError(error, response, next);
+      next(error);
     }
   });
 
   router.get("/auth/me", async (request, response, next) => {
-    try {
-      const auth = await requireAgentAuthentication(
-        request,
-        response,
-        config,
-        sessions,
-        adminIds,
-      );
-      if (!auth) return;
+    await withActor(request, response, next, async (auth) => {
       response.json(
-        agentLoginPayload(
-          config,
-          auth.principal,
-          auth.actor.isAdmin,
-          auth.token,
-        ),
+        agentPayload(auth.principal, auth.actor.isAdmin, auth.token),
       );
-    } catch (error) {
-      next(error);
-    }
+    });
   });
 
   router.post("/auth/logout", async (request, response, next) => {
-    try {
-      const auth = await requireAgentAuthentication(
-        request,
-        response,
-        config,
-        sessions,
-        adminIds,
-      );
-      if (!auth) return;
+    await withActor(request, response, next, async (auth) => {
       await sessions.revoke(auth.token);
       response.status(204).end();
-    } catch (error) {
-      next(error);
-    }
+    });
   });
 
   registerManagementOperations({
@@ -181,80 +155,11 @@ export function createAgentRouter(
   });
 
   router.use(jsonBodyErrorHandler);
-
-  async function withActor(
-    request: Request,
-    response: Response,
-    next: NextFunction,
-    handler: (auth: ManagementAuth) => Promise<void>,
-  ) {
-    try {
-      const auth = await requireAgentAuthentication(
-        request,
-        response,
-        config,
-        sessions,
-        adminIds,
-      );
-      if (!auth) return;
-      await handler(auth);
-    } catch (error) {
-      handleManagementError(error, response, next);
-    }
-  }
-
   return router;
 }
 
-async function requireAgentAuthentication(
-  request: Request,
-  response: Response,
-  config: StaticConfig,
-  sessions: ManagementSessionService,
-  adminIds: Set<string>,
-): Promise<ManagementAuth | null> {
-  const auth = await authenticateAgentRequest(
-    request,
-    config,
-    sessions,
-    adminIds,
-  );
-  if (!auth) {
-    response.status(401).json({
-      error: "login_required",
-      error_description: "agent login is required",
-    });
-    return null;
-  }
-  return auth;
-}
-
 function agentBaseUrl(request: Request) {
-  const forwardedProto = request.get("x-forwarded-proto");
-  const protocol = forwardedProto?.split(",")[0]?.trim() ?? request.protocol;
-  const host = request.get("host");
-  return `${protocol}://${host}/api/agent`;
-}
-
-function agentLoginPayload(
-  config: StaticConfig,
-  principal: AuthenticatedPrincipal,
-  isAdmin: boolean,
-  token: string,
-) {
-  return {
-    accessToken: token,
-    tokenType: "Bearer",
-    expiresIn: config.sessionTtlSeconds,
-    user: {
-      subjectId: principal.subjectId,
-      preferredUsername: principal.preferredUsername,
-      displayName: principal.displayName ?? principal.preferredUsername,
-      isAdmin,
-    },
-    clientSecretPolicy: {
-      defaultGraceSeconds: config.clientSecretDefaultGraceSeconds,
-      maxGraceSeconds: config.clientSecretMaxGraceSeconds,
-    },
-  };
+  const protocol =
+    request.get("x-forwarded-proto")?.split(",")[0]?.trim() ?? request.protocol;
+  return `${protocol}://${request.get("host")}/api/agent`;
 }

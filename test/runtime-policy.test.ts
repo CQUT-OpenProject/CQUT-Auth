@@ -3,49 +3,64 @@ import { test } from "vite-plus/test";
 import { readConfig } from "../src/config.js";
 import { encryptJson } from "../src/crypto.js";
 import { emptyEmailSettings } from "../src/email/email-settings.js";
-import type {
-  EmailSender,
-  SendVerificationCodeInput,
-} from "../src/email/email-sender.js";
 import { AppSettingsRepositoryImpl } from "../src/persistence/app-settings.repository.js";
 import {
   defaultRuntimePolicy,
   RuntimePolicyModule,
+  type PolicyValues,
 } from "../src/runtime-policy.js";
 import { ClientManagementError } from "../src/management/management-error.js";
+import { FakeEmailSender } from "./oidc-op.helpers.js";
 
 const secret = "test-runtime-policy-key";
+const admin = { subjectId: "admin" };
 
-test("runtime policy rejects default secret grace above the maximum without saving", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
+const config = () =>
+  readConfig({
+    APP_ENV: "test",
+    OIDC_KEY_ENCRYPTION_SECRET: secret,
+    OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-runtime-artifact-key",
+  });
+
+async function initPolicy(
+  store = new AppSettingsRepositoryImpl(() => undefined),
+) {
   const defaults = defaultRuntimePolicy(config());
   const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
-  await assert.rejects(
+  const active = await service.initialize();
+  const update = (
+    policyPatch: Partial<PolicyValues> = {},
+    email: unknown = emptyEmailSettings(),
+    expectedVersion = 0,
+    actor = admin,
+  ) =>
     service.update(
       {
-        expectedVersion: 0,
-        policy: {
-          ...defaults.policy,
-          clientSecretDefaultGraceSeconds: 10,
-          clientSecretMaxGraceSeconds: 9,
-        },
-        email: emptyEmailSettings(),
+        expectedVersion,
+        policy: { ...defaults.policy, ...policyPatch },
+        email,
       },
-      { subjectId: "admin" },
-    ),
-    (error: unknown) =>
-      error instanceof ClientManagementError &&
-      error.field === "clientSecretDefaultGraceSeconds",
+      actor,
+    );
+  return { store, defaults, service, active, update };
+}
+
+test("runtime policy rejects default secret grace above the maximum without saving", async () => {
+  const { service, update } = await initPolicy();
+  await assert.rejects(
+    update({
+      clientSecretDefaultGraceSeconds: 10,
+      clientSecretMaxGraceSeconds: 9,
+    }),
+    (e: unknown) =>
+      e instanceof ClientManagementError &&
+      e.field === "clientSecretDefaultGraceSeconds",
   );
   assert.equal((await service.getView()).version, 0);
 });
 
 test("runtime policy rejects non-positive email verification rate limits without saving", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const defaults = defaultRuntimePolicy(config());
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
+  const { service, update } = await initPolicy();
   const keys = [
     "emailVerifyRateLimitSubjectMax",
     "emailVerifyRateLimitSubjectWindowSeconds",
@@ -59,152 +74,68 @@ test("runtime policy rejects non-positive email verification rate limits without
   for (const key of keys) {
     for (const value of [0, -1]) {
       await assert.rejects(
-        service.update(
-          {
-            expectedVersion: 0,
-            policy: { ...defaults.policy, [key]: value },
-            email: emptyEmailSettings(),
-          },
-          { subjectId: "admin" },
-        ),
-        (error: unknown) =>
-          error instanceof ClientManagementError && error.field === key,
+        update({ [key]: value }),
+        (e: unknown) => e instanceof ClientManagementError && e.field === key,
       );
       assert.equal((await service.getView()).version, 0);
     }
   }
 });
 
-class FakeEmailSender implements EmailSender {
-  readonly sent: SendVerificationCodeInput[] = [];
-  async sendVerificationCode(input: SendVerificationCodeInput): Promise<void> {
-    this.sent.push(input);
-  }
-}
-
-function config() {
-  return readConfig({
-    APP_ENV: "test",
-    OIDC_KEY_ENCRYPTION_SECRET: secret,
-    OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-runtime-artifact-key",
-  });
-}
-
 test("runtime policy saves a pending version without changing the active snapshot", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const activeConfig = config();
-  const defaults = defaultRuntimePolicy(activeConfig);
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  const active = await service.initialize();
-
-  const nextPolicy = {
-    ...defaults.policy,
-    accessTokenTtlSeconds: 901,
-  };
-  const saved = await service.update(
-    {
-      expectedVersion: 0,
-      policy: nextPolicy,
-      email: emptyEmailSettings(),
-    },
-    { subjectId: "admin" },
-  );
-
+  const { store, active, update } = await initPolicy();
+  const saved = await update({ accessTokenTtlSeconds: 901 });
   assert.equal(saved.version, 1);
   assert.equal(saved.loadedVersion, 0);
   assert.equal(saved.restartRequired, true);
   assert.equal(active.policy.accessTokenTtlSeconds, 300);
 
-  const restartedConfig = config();
-  const restarted = new RuntimePolicyModule(
-    store,
-    secret,
-    defaultRuntimePolicy(restartedConfig),
-  );
-  const restartedSnapshot = await restarted.initialize();
-  assert.equal(restartedSnapshot.policy.accessTokenTtlSeconds, 901);
-  assert.equal((await restarted.getView()).restartRequired, false);
+  const restarted = await initPolicy(store);
+  assert.equal(restarted.active.policy.accessTokenTtlSeconds, 901);
+  assert.equal((await restarted.service.getView()).restartRequired, false);
 });
 
 test("runtime policy rejects cross-field violations atomically", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const activeConfig = config();
-  const defaults = defaultRuntimePolicy(activeConfig);
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
-
+  const { defaults, service, update } = await initPolicy();
   await assert.rejects(
-    service.update(
-      {
-        expectedVersion: 0,
-        policy: {
-          ...defaults.policy,
-          sessionIdleTtlSeconds: defaults.policy.sessionTtlSeconds + 1,
-        },
-        email: emptyEmailSettings(),
-      },
-      { subjectId: "admin" },
-    ),
+    update({ sessionIdleTtlSeconds: defaults.policy.sessionTtlSeconds + 1 }),
     /session idle TTL must not exceed session TTL/,
   );
   assert.equal((await service.getView()).version, 0);
 });
 
 test("runtime policy normalizes the sender and rejects malformed from addresses", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const defaults = defaultRuntimePolicy(config());
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
-
-  const saved = await service.update(
+  const { update } = await initPolicy();
+  const saved = await update(
+    {},
     {
-      expectedVersion: 0,
-      policy: defaults.policy,
-      email: {
-        provider: "resend",
-        resend: { apiKey: "re_test", from: "Cialli Dev<noreply@example.com>" },
-      },
+      provider: "resend",
+      resend: { apiKey: "re_test", from: "Cialli Dev<noreply@example.com>" },
     },
-    { subjectId: "admin" },
   );
   assert.equal(saved.email.resend.from, "Cialli Dev <noreply@example.com>");
 
   await assert.rejects(
-    service.update(
-      {
-        expectedVersion: saved.version,
-        policy: defaults.policy,
-        email: {
-          provider: "resend",
-          resend: { apiKey: "re_test", from: "CQUT-Auth" },
-        },
-      },
-      { subjectId: "admin" },
+    update(
+      {},
+      { provider: "resend", resend: { apiKey: "re_test", from: "CQUT-Auth" } },
+      saved.version,
     ),
     /sender must be 'email@example\.com' or 'Name <email@example\.com>'/,
   );
 });
 
 test("send test exercises the submitted draft without stamping the stored config", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const defaults = defaultRuntimePolicy(config());
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
-  await service.update(
+  const { service, update } = await initPolicy();
+  await update(
+    {},
     {
-      expectedVersion: 0,
-      policy: defaults.policy,
-      email: {
-        provider: "resend",
-        resend: { apiKey: "re_saved", from: "Saved <saved@example.com>" },
-      },
+      provider: "resend",
+      resend: { apiKey: "re_saved", from: "Saved <saved@example.com>" },
     },
-    { subjectId: "admin" },
   );
   const sender = new FakeEmailSender();
 
-  // A draft that differs from the stored settings is validated and sent, but
-  // must not mark the stored configuration as verified nor bump its version.
   const draftView = await service.sendTest(
     {
       expectedVersion: 1,
@@ -214,16 +145,14 @@ test("send test exercises the submitted draft without stamping the stored config
         resend: { apiKey: "", from: "Draft <draft@example.com>" },
       },
     },
-    { subjectId: "admin" },
+    admin,
     sender,
   );
-  assert.equal(sender.sent.length, 1);
-  assert.equal(sender.sent[0]?.to, "admin@example.com");
+  assert.equal(sender.sentVerifications.length, 1);
+  assert.equal(sender.sentVerifications[0]?.to, "admin@example.com");
   assert.equal(draftView.version, 1);
   assert.equal(draftView.email.verification.status, "unverified");
 
-  // An invalid draft is rejected even though the stored settings are valid,
-  // proving the draft is what actually gets tested.
   await assert.rejects(
     service.sendTest(
       {
@@ -231,14 +160,12 @@ test("send test exercises the submitted draft without stamping the stored config
         recipient: "admin@example.com",
         email: { provider: "smtp", smtp: {} },
       },
-      { subjectId: "admin" },
+      admin,
       sender,
     ),
     /SMTP host, port and sender are required/,
   );
 
-  // A draft identical to the stored settings keeps the legacy behaviour:
-  // the stored configuration is stamped verified.
   const sameView = await service.sendTest(
     {
       expectedVersion: 1,
@@ -248,7 +175,7 @@ test("send test exercises the submitted draft without stamping the stored config
         resend: { apiKey: "", from: "Saved <saved@example.com>" },
       },
     },
-    { subjectId: "admin" },
+    admin,
     sender,
   );
   assert.equal(sameView.version, 2);
@@ -256,12 +183,8 @@ test("send test exercises the submitted draft without stamping the stored config
 });
 
 test("send test works against a draft before anything is saved", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const defaults = defaultRuntimePolicy(config());
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
+  const { service } = await initPolicy();
   const sender = new FakeEmailSender();
-
   const view = await service.sendTest(
     {
       expectedVersion: 0,
@@ -271,10 +194,10 @@ test("send test works against a draft before anything is saved", async () => {
         resend: { apiKey: "re_draft", from: "Draft <draft@example.com>" },
       },
     },
-    { subjectId: "admin" },
+    admin,
     sender,
   );
-  assert.equal(sender.sent.length, 1);
+  assert.equal(sender.sentVerifications.length, 1);
   assert.equal(view.version, 0);
   assert.equal(view.email.provider, "disabled");
 });
@@ -302,14 +225,7 @@ test("runtime policy ignores the removed legacy email row", async () => {
       createdAt: now,
     },
   });
-  const activeConfig = config();
-  const service = new RuntimePolicyModule(
-    store,
-    secret,
-    defaultRuntimePolicy(activeConfig),
-  );
-  await service.initialize();
-  const view = await service.getView();
+  const view = await (await initPolicy(store)).service.getView();
   assert.equal(view.email.provider, "disabled");
   assert.equal(view.email.resend.apiKeyConfigured, false);
   assert.equal(view.version, 0);
@@ -317,20 +233,8 @@ test("runtime policy ignores the removed legacy email row", async () => {
 });
 
 test("listAuditLogs returns app setting audit logs", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const defaults = defaultRuntimePolicy(config());
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
-
-  await service.update(
-    {
-      expectedVersion: 0,
-      policy: defaults.policy,
-      email: emptyEmailSettings(),
-    },
-    { subjectId: "admin-1" },
-  );
-
+  const { service, update } = await initPolicy();
+  await update({}, emptyEmailSettings(), 0, { subjectId: "admin-1" });
   const logs = await service.listAuditLogs();
   assert.equal(logs.length, 1);
   assert.equal(logs[0]?.actorSubjectId, "admin-1");
@@ -338,12 +242,8 @@ test("listAuditLogs returns app setting audit logs", async () => {
 });
 
 test("runtime policy validates SMTP host safety and rejects metadata addresses or malformed hosts", async () => {
-  const store = new AppSettingsRepositoryImpl(() => undefined);
-  const defaults = defaultRuntimePolicy(config());
-  const service = new RuntimePolicyModule(store, secret, defaults);
-  await service.initialize();
-
-  const dangerousHosts = [
+  const { update } = await initPolicy();
+  for (const host of [
     "169.254.169.254",
     "0.0.0.0",
     "255.255.255.255",
@@ -356,46 +256,30 @@ test("runtime policy validates SMTP host safety and rejects metadata addresses o
     "http://smtp.example.com",
     "smtp.example.com/path",
     "user@smtp.example.com",
-  ];
-
-  for (const host of dangerousHosts) {
+  ]) {
     await assert.rejects(
-      service.update(
+      update(
+        {},
         {
-          expectedVersion: 0,
-          policy: defaults.policy,
-          email: {
-            provider: "smtp",
-            smtp: {
-              host,
-              port: 587,
-              from: "noreply@example.com",
-            },
-          },
+          provider: "smtp",
+          smtp: { host, port: 587, from: "noreply@example.com" },
         },
-        { subjectId: "admin" },
       ),
       /SMTP host is invalid or not permitted/,
       `Expected host "${host}" to be rejected`,
     );
   }
-
-  // Valid SMTP host should succeed
-  const saved = await service.update(
+  const saved = await update(
+    {},
     {
-      expectedVersion: 0,
-      policy: defaults.policy,
-      email: {
-        provider: "smtp",
-        smtp: {
-          host: "smtp.cqut.edu.cn",
-          port: 465,
-          secure: true,
-          from: "CQUT Auth <auth@cqut.edu.cn>",
-        },
+      provider: "smtp",
+      smtp: {
+        host: "smtp.cqut.edu.cn",
+        port: 465,
+        secure: true,
+        from: "CQUT Auth <auth@cqut.edu.cn>",
       },
     },
-    { subjectId: "admin" },
   );
   assert.equal(saved.email.provider, "smtp");
   assert.equal(saved.email.smtp.host, "smtp.cqut.edu.cn");

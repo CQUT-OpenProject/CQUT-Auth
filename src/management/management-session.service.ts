@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type { AuthenticatedPrincipal } from "../identity/index.js";
 import type {
-  ManagementSessionRepository,
   IdentityRepository,
+  ManagementSessionRepository,
 } from "../persistence/contracts.js";
 import { base64Url, sha256 } from "../utils.js";
 
@@ -22,17 +22,17 @@ export class ManagementSessionService {
 
   async create(subjectId: string) {
     const token = this.createToken();
-    const tokenHash = sha256(token);
     const now = this.now();
+    const nowIso = now.toISOString();
     const expiresAt = new Date(
       now.getTime() + this.absoluteTtlSeconds * 1000,
     ).toISOString();
     await this.sessions.deleteManagementSessionsBySubjectId(subjectId);
     await this.sessions.createManagementSession({
-      tokenHash,
+      tokenHash: sha256(token),
       subjectId,
-      createdAt: now.toISOString(),
-      lastSeenAt: now.toISOString(),
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
       expiresAt,
     });
     return { token, expiresAt };
@@ -41,28 +41,19 @@ export class ManagementSessionService {
   async authenticate(
     token: string | undefined,
   ): Promise<AuthenticatedPrincipal | null> {
-    if (!token) {
-      return null;
-    }
+    if (!token) return null;
     const tokenHash = sha256(token);
     const session = await this.sessions.findManagementSession(tokenHash);
-    if (!session) {
-      return null;
-    }
+    if (!session) return null;
     const now = this.now();
     const nowMs = now.getTime();
     const lastSeenMs = new Date(session.lastSeenAt).getTime();
-    const idleExpiresAt = lastSeenMs + this.idleTtlSeconds * 1000;
-    if (
+    const expired =
       new Date(session.expiresAt).getTime() <= nowMs ||
-      idleExpiresAt <= nowMs
-    ) {
-      await this.sessions.deleteManagementSession(tokenHash);
-      return null;
-    }
-    const principal = await this.identity.findPrincipalBySubjectId(
-      session.subjectId,
-    );
+      lastSeenMs + this.idleTtlSeconds * 1000 <= nowMs;
+    const principal = expired
+      ? null
+      : await this.identity.findPrincipalBySubjectId(session.subjectId);
     if (!principal) {
       await this.sessions.deleteManagementSession(tokenHash);
       return null;
@@ -74,8 +65,6 @@ export class ManagementSessionService {
   }
 
   async revoke(token: string | undefined) {
-    if (token) {
-      await this.sessions.deleteManagementSession(sha256(token));
-    }
+    if (token) await this.sessions.deleteManagementSession(sha256(token));
   }
 }

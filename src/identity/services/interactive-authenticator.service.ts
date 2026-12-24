@@ -1,15 +1,15 @@
-import type { IdentityStore } from "../store.js";
-import type {
-  AuthenticatedPrincipal,
-  CampusVerifierProvider,
-  InteractiveLoginInput,
-  SubjectIdentityRecord,
-  SubjectProfileRecord,
-  VerificationIdentity,
-} from "../types.js";
-import { hasSafeCredentialLengths } from "../types.js";
-import { IdentityCoreError } from "../errors.js";
 import { randomId } from "../../utils.js";
+import { IdentityCoreError } from "../errors.js";
+import {
+  hasSafeCredentialLengths,
+  type AuthenticatedPrincipal,
+  type CampusVerifierProvider,
+  type IdentityStore,
+  type InteractiveLoginInput,
+  type SubjectIdentityRecord,
+  type SubjectProfileRecord,
+  type VerificationIdentity,
+} from "../types.js";
 
 export class InteractiveAuthenticatorService {
   constructor(
@@ -21,12 +21,11 @@ export class InteractiveAuthenticatorService {
   async authenticate(
     input: InteractiveLoginInput,
   ): Promise<AuthenticatedPrincipal> {
-    if (!input.account || !input.password) {
+    if (!input.account || !input.password)
       throw new IdentityCoreError(
         "invalid_request",
         "missing account or password",
       );
-    }
     if (!hasSafeCredentialLengths(input.account, input.password)) {
       throw new IdentityCoreError(
         "invalid_request",
@@ -34,57 +33,45 @@ export class InteractiveAuthenticatorService {
       );
     }
     const provider = this.providers.get(input.provider);
-    if (!provider) {
+    if (!provider)
       throw new IdentityCoreError(
         "unknown_provider",
         `unknown auth provider: ${input.provider}`,
       );
-    }
     const identity = await provider.verifyCredentials({
       account: input.account,
       password: input.password,
     });
-    const linkedIdentity = await this.linkVerifiedIdentity(
-      input.provider,
-      identity,
-    );
-    const profile = await this.ensureProfile({
-      subjectId: linkedIdentity.subjectId,
-      preferredUsername: linkedIdentity.schoolUid,
-      displayName: `User-${linkedIdentity.schoolUid}`,
-    });
-    const subject = await this.store.findSubject(linkedIdentity.subjectId);
-    if (!subject || subject.status !== "active") {
+    const linked = await this.linkVerifiedIdentity(input.provider, identity);
+    const profile = await this.updateProfile(linked.subjectId, (existing) => ({
+      preferredUsername: existing?.preferredUsername ?? linked.schoolUid,
+      displayName: existing?.displayName ?? `User-${linked.schoolUid}`,
+    }));
+    const subject = await this.store.findSubject(linked.subjectId);
+    if (!subject || subject.status !== "active")
       throw new IdentityCoreError("verification_failed", "subject is inactive");
-    }
     return {
-      subjectId: linkedIdentity.subjectId,
-      schoolUid: linkedIdentity.schoolUid,
-      school: linkedIdentity.school,
-      studentStatus: linkedIdentity.currentStudentStatus,
-      identitySource: linkedIdentity.provider,
-      identityKey: linkedIdentity.identityKey,
+      subjectId: linked.subjectId,
+      schoolUid: linked.schoolUid,
+      school: linked.school,
+      studentStatus: linked.currentStudentStatus,
+      identitySource: linked.provider,
+      identityKey: linked.identityKey,
       emailVerified: profile.emailVerified,
-      preferredUsername: profile.preferredUsername ?? linkedIdentity.schoolUid,
+      preferredUsername: profile.preferredUsername ?? linked.schoolUid,
       ...(profile.email ? { email: profile.email } : {}),
       ...(profile.displayName ? { displayName: profile.displayName } : {}),
     };
   }
 
-  async setEmail(
-    subjectId: string,
-    email: string,
-  ): Promise<SubjectProfileRecord> {
+  setEmail(subjectId: string, email: string) {
     return this.updateProfile(subjectId, () => ({
       email,
       emailVerified: false,
     }));
   }
 
-  async setVerifiedEmail(
-    subjectId: string,
-    email: string,
-  ): Promise<SubjectProfileRecord> {
+  setVerifiedEmail(subjectId: string, email: string) {
     return this.updateProfile(subjectId, () => ({
       email,
       emailVerified: true,
@@ -98,45 +85,20 @@ export class InteractiveAuthenticatorService {
     const identityKey =
       identity.identityHash ?? `${provider}:${identity.schoolUid}`;
     const now = new Date().toISOString();
-    const existing = await this.store.findIdentity(provider, identityKey);
-    if (existing) {
-      return this.store.updateIdentity(provider, identityKey, {
-        schoolUid: identity.schoolUid,
-        currentStudentStatus: identity.studentStatus,
-        school: identity.school,
-        updatedAt: now,
-      });
+    const shared = {
+      schoolUid: identity.schoolUid,
+      currentStudentStatus: identity.studentStatus,
+      school: identity.school,
+      updatedAt: now,
+    };
+    if (await this.store.findIdentity(provider, identityKey)) {
+      return this.store.updateIdentity(provider, identityKey, shared);
     }
     const subjectId = this.createSubjectId();
     return this.store.createSubjectWithIdentity(
-      {
-        subjectId,
-        status: "active",
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        subjectId,
-        provider,
-        schoolUid: identity.schoolUid,
-        identityKey,
-        currentStudentStatus: identity.studentStatus,
-        school: identity.school,
-        createdAt: now,
-        updatedAt: now,
-      },
+      { subjectId, status: "active", createdAt: now, updatedAt: now },
+      { subjectId, provider, identityKey, createdAt: now, ...shared },
     );
-  }
-
-  private async ensureProfile(input: {
-    subjectId: string;
-    preferredUsername: string;
-    displayName: string;
-  }): Promise<SubjectProfileRecord> {
-    return this.updateProfile(input.subjectId, (existing) => ({
-      preferredUsername: existing?.preferredUsername ?? input.preferredUsername,
-      displayName: existing?.displayName ?? input.displayName,
-    }));
   }
 
   private async updateProfile(
@@ -146,13 +108,12 @@ export class InteractiveAuthenticatorService {
     ) => Partial<SubjectProfileRecord>,
   ): Promise<SubjectProfileRecord> {
     const existing = await this.store.getProfile(subjectId);
-    const next: SubjectProfileRecord = {
+    return this.store.upsertProfile({
       subjectId,
       emailVerified: existing?.emailVerified ?? false,
       ...existing,
       ...merge(existing),
       updatedAt: new Date().toISOString(),
-    };
-    return this.store.upsertProfile(next);
+    });
   }
 }
