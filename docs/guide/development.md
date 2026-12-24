@@ -4,7 +4,7 @@
 
 本项目使用 [Vite+](https://viteplus.dev) 统一管理开发工具链，请勿使用其它工具进行管理。
 
-项目使用 Vite+ 统一管理 Node.js、pnpm、Vite、Vitest、Oxlint 和 Oxfmt：
+从旧版本升级时，先用 `vp env install` 安装 Node.js 24.24.0 和 pnpm 12.30.1，再用 `vp install --frozen-lockfile` 按新锁文件安装依赖。自行部署时，请在启动服务前升级 Node.js。
 
 ```bash
 vp env current # 查看当前项目解析出的 Node.js 与 pnpm
@@ -12,7 +12,7 @@ vp env install # 安装 .node-version 与 packageManager 声明的环境
 vp install     # 按 pnpm-lock.yaml 安装依赖
 ```
 
-`.node-version` 固定日常开发、CI 和容器构建使用的 Node.js 24.21.0；`package.json` 的 `engines.node` 声明应用支持 Node.js 24 及以上版本。升级 Node.js 时应先修改 `.node-version`，再完整运行下方检查。
+`.node-version` 固定日常开发、CI 和容器构建使用的 Node.js 24.24.0。CAS SDK 2.1.1 要求 Node.js 24.24.0 或更高版本。升级 Node.js 时应先修改 `.node-version`，再完整运行下方检查。
 
 用 `vp --version` 查看全局和项目版本。升级 Vite+ 时，用 `vp toolchain vite-plus-core --global` 核对目标 CLI 配套的核心版本。同步更新 `pnpm-workspace.yaml` 中的两个版本号和 Dockerfile 的基础镜像，再用 `vp install` 更新锁文件。
 

@@ -24,7 +24,7 @@ CQUT-Auth is an OpenID Connect provider for approved clients. It verifies univer
 
 ## Validation
 
-Run commands from the repository root through Vite+ (`vp`). Check Node `24.21.0` and pnpm `10.32.1` with `vp env current`. Use `vp install` after cloning or dependency changes and `vp run dev` to start the server and UI together.
+Run commands from the repository root through Vite+ (`vp`). Check Node `24.24.0` and pnpm `12.30.1` with `vp env current`. Use `vp install` after cloning or dependency changes and `vp run dev` to start the server and UI together.
 
 For a fresh test environment, `vp run init-env -- --profile test` writes `deploy/.env` and `deploy/oidc-clients.json` and prints a demo client secret. Use `--force` only for an intentional overwrite. Manage the local Compose stack with `vp run docker:up` and `vp run docker:down`.
 

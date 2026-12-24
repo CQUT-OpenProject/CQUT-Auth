@@ -21,7 +21,7 @@ assignees: ""
 
 ### 环境信息
 
-- **Node.js 版本**: Node.js 24+
+- **Node.js 版本**: Node.js 24.24.0+
 - **CQUT-Auth 版本/Commit**:
 - **部署环境**: Docker Compose / 本地开发
 - **浏览器/客户端**:
