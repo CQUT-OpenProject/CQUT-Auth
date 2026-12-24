@@ -13,6 +13,7 @@ const TEST_TICKET = "ST-test-ticket";
 const TEST_AUTH_SERVER_TOKEN = "secret-auth-server-token";
 
 type CasServerOptions = {
+  providerTimeoutMs?: number;
   user?: string;
   uid?: string | null;
   userCode?: string | null;
@@ -22,7 +23,39 @@ type CasServerOptions = {
   validationXml?: string;
 };
 
-async function startCasServer(options: CasServerOptions = {}) {
+const casResponse = (body: string) =>
+  `<cas:serviceResponse xmlns:cas="${CAS_NAMESPACE}">${body}</cas:serviceResponse>`;
+
+function createSuccessXml(options: CasServerOptions = {}) {
+  const user = options.user ?? TEST_ACCOUNT;
+  const uid = options.uid === undefined ? user : options.uid;
+  const userCode = options.userCode === undefined ? user : options.userCode;
+  return casResponse(
+    `<cas:authenticationSuccess>` +
+      `<cas:user>${user}</cas:user>` +
+      (uid === null ? "" : `<cas:uid>${uid}</cas:uid>`) +
+      `<cas:authServerToken>${TEST_AUTH_SERVER_TOKEN}</cas:authServerToken>` +
+      `<cas:attributes>` +
+      (userCode === null ? "" : `<cas:user_code>${userCode}</cas:user_code>`) +
+      `<cas:user_name>Ignored Name</cas:user_name>` +
+      `<cas:user_user_type>3</cas:user_user_type>` +
+      `</cas:attributes></cas:authenticationSuccess>`,
+  );
+}
+
+async function withCasServer(
+  fn: (ctx: {
+    baseUrl: string;
+    service: string;
+    provider: CqutCampusVerifierProvider;
+    requests: Array<{
+      method: string;
+      pathWithQuery: string;
+      referer?: string;
+    }>;
+  }) => Promise<void>,
+  options: CasServerOptions = {},
+) {
   const requests: Array<{
     method: string;
     pathWithQuery: string;
@@ -30,8 +63,10 @@ async function startCasServer(options: CasServerOptions = {}) {
   }> = [];
   let remainingLoginPageFailures = options.loginPageFailures ?? 0;
   const server = createServer((req, res) => {
-    const host = req.headers.host ?? "127.0.0.1";
-    const url = new URL(req.url ?? "/", `http://${host}`);
+    const url = new URL(
+      req.url ?? "/",
+      `http://${req.headers.host ?? "127.0.0.1"}`,
+    );
     requests.push({
       method: req.method ?? "GET",
       pathWithQuery: `${url.pathname}${url.search}`,
@@ -56,7 +91,6 @@ async function startCasServer(options: CasServerOptions = {}) {
         res.end("login page");
         return;
       }
-
       const service = url.searchParams.get("service");
       assert.ok(service);
       const redirect = new URL(service);
@@ -68,7 +102,6 @@ async function startCasServer(options: CasServerOptions = {}) {
       res.end();
       return;
     }
-
     if (
       url.pathname === "/center-auth-server/sso/doLogin" &&
       req.method === "POST"
@@ -78,7 +111,6 @@ async function startCasServer(options: CasServerOptions = {}) {
       res.end(JSON.stringify({ code: 200, msg: "登录成功" }));
       return;
     }
-
     if (
       url.pathname === "/center-auth-server/cas/serviceValidate" &&
       req.method === "GET"
@@ -88,15 +120,9 @@ async function startCasServer(options: CasServerOptions = {}) {
       res.end(options.validationXml ?? createSuccessXml(options));
       return;
     }
-
-    if (url.pathname === "/ump/common/login/authSourceAuth/auth") {
-      res.statusCode = 418;
-      res.end("portal service must not be requested");
-      return;
-    }
-
-    res.statusCode = 404;
-    res.end("not found");
+    res.statusCode =
+      url.pathname === "/ump/common/login/authSourceAuth/auth" ? 418 : 404;
+    res.end("unexpected");
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -106,56 +132,39 @@ async function startCasServer(options: CasServerOptions = {}) {
     throw new Error("failed to start test server");
   }
   const baseUrl = `http://127.0.0.1:${address.port}`;
-
-  return {
-    baseUrl,
-    requests,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-      }),
-  };
-}
-
-function createProvider(baseUrl: string) {
-  return new CqutCampusVerifierProvider({
+  const service = `${baseUrl}/ump/common/login/authSourceAuth/auth?applicationCode=${APP_CODE}`;
+  const provider = new CqutCampusVerifierProvider({
     schoolCode: "cqut",
-    providerTimeoutMs: 3000,
+    providerTimeoutMs: options.providerTimeoutMs ?? 3000,
     providerTotalTimeoutMs: 10000,
     uisBaseUrl: baseUrl,
     casApplicationCode: APP_CODE,
-    casServiceUrl: `${baseUrl}/ump/common/login/authSourceAuth/auth?applicationCode=${APP_CODE}`,
+    casServiceUrl: service,
   });
-}
-
-function createSuccessXml(options: CasServerOptions = {}) {
-  const user = options.user ?? TEST_ACCOUNT;
-  const uid = options.uid === undefined ? user : options.uid;
-  const userCode = options.userCode === undefined ? user : options.userCode;
-  return casResponse(
-    `<cas:authenticationSuccess>` +
-      `<cas:user>${user}</cas:user>` +
-      (uid === null ? "" : `<cas:uid>${uid}</cas:uid>`) +
-      `<cas:authServerToken>${TEST_AUTH_SERVER_TOKEN}</cas:authServerToken>` +
-      `<cas:attributes>` +
-      (userCode === null ? "" : `<cas:user_code>${userCode}</cas:user_code>`) +
-      `<cas:user_name>Ignored Name</cas:user_name>` +
-      `<cas:user_user_type>3</cas:user_user_type>` +
-      `</cas:attributes>` +
-      `</cas:authenticationSuccess>`,
-  );
-}
-
-function casResponse(body: string) {
-  return `<cas:serviceResponse xmlns:cas="${CAS_NAMESPACE}">${body}</cas:serviceResponse>`;
-}
-
-test("CqutCampusVerifierProvider validates a CAS ticket without visiting the portal service", async () => {
-  const upstream = await startCasServer();
-  const provider = createProvider(upstream.baseUrl);
-  const service = `${upstream.baseUrl}/ump/common/login/authSourceAuth/auth?applicationCode=${APP_CODE}`;
 
   try {
+    await fn({ baseUrl, service, provider, requests });
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+}
+
+test("zero per-request timeout allows CAS login within the overall deadline", () =>
+  withCasServer(
+    async ({ provider }) => {
+      const identity = await provider.verifyCredentials({
+        account: TEST_ACCOUNT,
+        password: TEST_PASSWORD,
+      });
+      assert.equal(identity.schoolUid, TEST_ACCOUNT);
+    },
+    { providerTimeoutMs: 0 },
+  ));
+
+test("CqutCampusVerifierProvider validates a CAS ticket without visiting the portal service", () =>
+  withCasServer(async ({ baseUrl, service, provider, requests }) => {
     const identity = await provider.verifyCredentials({
       account: TEST_ACCOUNT,
       password: TEST_PASSWORD,
@@ -163,258 +172,197 @@ test("CqutCampusVerifierProvider validates a CAS ticket without visiting the por
     assert.equal(identity.schoolUid, TEST_ACCOUNT);
     assert.equal(identity.identityHash, `cqut:${TEST_ACCOUNT}`);
     assert.equal(identity.studentStatus, "active");
-  } finally {
-    await upstream.close();
-  }
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.pathWithQuery.split("?")[0]}`),
+      [
+        `GET /center-auth-server/${APP_CODE}/cas/login`,
+        "POST /center-auth-server/sso/doLogin",
+        `GET /center-auth-server/${APP_CODE}/cas/login`,
+        "GET /center-auth-server/cas/serviceValidate",
+      ],
+    );
+    assert.equal(
+      requests.some((r) =>
+        r.pathWithQuery.startsWith("/ump/common/login/authSourceAuth/auth"),
+      ),
+      false,
+    );
+    const validationRequest = requests.find((r) =>
+      r.pathWithQuery.startsWith("/center-auth-server/cas/serviceValidate?"),
+    );
+    assert.ok(validationRequest);
+    const validationUrl = new URL(validationRequest.pathWithQuery, baseUrl);
+    assert.equal(validationUrl.searchParams.get("service"), service);
+    assert.equal(validationUrl.searchParams.get("ticket"), TEST_TICKET);
+  }));
 
-  assert.deepEqual(
-    upstream.requests.map(
-      (item) => `${item.method} ${item.pathWithQuery.split("?")[0]}`,
-    ),
-    [
-      `GET /center-auth-server/${APP_CODE}/cas/login`,
-      "POST /center-auth-server/sso/doLogin",
-      `GET /center-auth-server/${APP_CODE}/cas/login`,
-      "GET /center-auth-server/cas/serviceValidate",
-    ],
-  );
-  assert.equal(
-    upstream.requests.some((item) =>
-      item.pathWithQuery.startsWith("/ump/common/login/authSourceAuth/auth"),
-    ),
-    false,
-  );
-  const validationRequest = upstream.requests.find((item) =>
-    item.pathWithQuery.startsWith("/center-auth-server/cas/serviceValidate?"),
-  );
-  assert.ok(validationRequest);
-  const validationUrl = new URL(
-    validationRequest.pathWithQuery,
-    upstream.baseUrl,
-  );
-  assert.equal(validationUrl.searchParams.get("service"), service);
-  assert.equal(validationUrl.searchParams.get("ticket"), TEST_TICKET);
-});
-
-test("CqutCampusVerifierProvider sends the configured CAS service URL as the delegated login Referer", async () => {
-  const upstream = await startCasServer();
-  const provider = createProvider(upstream.baseUrl);
-  const service = `${upstream.baseUrl}/ump/common/login/authSourceAuth/auth?applicationCode=${APP_CODE}`;
-
-  try {
+test("CqutCampusVerifierProvider sends the configured CAS service URL as the delegated login Referer", () =>
+  withCasServer(async ({ service, provider, requests }) => {
     await provider.verifyCredentials({
       account: TEST_ACCOUNT,
       password: TEST_PASSWORD,
     });
-  } finally {
-    await upstream.close();
-  }
+    const firstCasLogin = requests.find(
+      (r) =>
+        r.method === "GET" &&
+        r.pathWithQuery.startsWith(`/center-auth-server/${APP_CODE}/cas/login`),
+    );
+    assert.equal(firstCasLogin?.referer, service);
+  }));
 
-  const firstCasLogin = upstream.requests.find(
-    (item) =>
-      item.method === "GET" &&
-      item.pathWithQuery.startsWith(
-        `/center-auth-server/${APP_CODE}/cas/login`,
-      ),
-  );
-  assert.ok(firstCasLogin);
-  assert.equal(firstCasLogin.referer, service);
-});
+test("CqutCampusVerifierProvider normalizes the CAS user before deriving the identity key", () =>
+  withCasServer(
+    async ({ provider }) => {
+      const upper = await provider.verifyCredentials({
+        account: "  Zhang.SAN  ",
+        password: TEST_PASSWORD,
+      });
+      const lower = await provider.verifyCredentials({
+        account: "zhang.san",
+        password: TEST_PASSWORD,
+      });
+      assert.equal(upper.schoolUid, "zhang.san");
+      assert.equal(upper.identityHash, "cqut:zhang.san");
+      assert.equal(upper.identityHash, lower.identityHash);
+    },
+    { user: "zhang.san" },
+  ));
 
-test("CqutCampusVerifierProvider normalizes the CAS user before deriving the identity key", async () => {
-  const upstream = await startCasServer({ user: "zhang.san" });
-  const provider = createProvider(upstream.baseUrl);
+test("CqutCampusVerifierProvider does not retry past two CAS login attempts", () =>
+  withCasServer(
+    async ({ provider, requests }) => {
+      await assert.rejects(
+        provider.verifyCredentials({
+          account: TEST_ACCOUNT,
+          password: TEST_PASSWORD,
+        }),
+        RetryableProviderError,
+      );
+      const casLogins = requests.filter((r) =>
+        r.pathWithQuery.startsWith(`/center-auth-server/${APP_CODE}/cas/login`),
+      );
+      assert.equal(casLogins.length, 2);
+      assert.ok(casLogins.every((r) => r.method === "GET"));
+      assert.ok(
+        !requests.some((r) =>
+          r.pathWithQuery.startsWith("/center-auth-server/sso/doLogin"),
+        ),
+      );
+    },
+    { loginPageFailures: 2 },
+  ));
 
-  try {
-    const upper = await provider.verifyCredentials({
-      account: "  Zhang.SAN  ",
-      password: TEST_PASSWORD,
-    });
-    const lower = await provider.verifyCredentials({
-      account: "zhang.san",
-      password: TEST_PASSWORD,
-    });
-    assert.equal(upper.schoolUid, "zhang.san");
-    assert.equal(upper.identityHash, "cqut:zhang.san");
-    assert.equal(upper.identityHash, lower.identityHash);
-  } finally {
-    await upstream.close();
-  }
-});
-
-test("CqutCampusVerifierProvider does not retry past two CAS login attempts", async () => {
-  const upstream = await startCasServer({ loginPageFailures: 2 });
-  const provider = createProvider(upstream.baseUrl);
-
-  try {
-    await assert.rejects(
-      provider.verifyCredentials({
+test("CqutCampusVerifierProvider retries transient CAS login GET failures", () =>
+  withCasServer(
+    async ({ provider, requests }) => {
+      const identity = await provider.verifyCredentials({
         account: TEST_ACCOUNT,
         password: TEST_PASSWORD,
-      }),
-      (error: unknown) => {
-        assert.ok(error instanceof RetryableProviderError);
-        return true;
-      },
-    );
-  } finally {
-    await upstream.close();
-  }
-
-  const casLoginRequests = upstream.requests.filter((item) =>
-    item.pathWithQuery.startsWith(`/center-auth-server/${APP_CODE}/cas/login`),
-  );
-  assert.equal(casLoginRequests.length, 2);
-  assert.ok(casLoginRequests.every((item) => item.method === "GET"));
-  assert.ok(
-    !upstream.requests.some((item) =>
-      item.pathWithQuery.startsWith("/center-auth-server/sso/doLogin"),
-    ),
-  );
-});
-
-test("CqutCampusVerifierProvider retries transient CAS login GET failures", async () => {
-  const upstream = await startCasServer({ loginPageFailures: 1 });
-  const provider = createProvider(upstream.baseUrl);
-
-  try {
-    const identity = await provider.verifyCredentials({
-      account: TEST_ACCOUNT,
-      password: TEST_PASSWORD,
-    });
-    assert.equal(identity.schoolUid, TEST_ACCOUNT);
-    assert.equal(identity.studentStatus, "active");
-  } finally {
-    await upstream.close();
-  }
-
-  assert.deepEqual(
-    upstream.requests.map(
-      (item) => `${item.method} ${item.pathWithQuery.split("?")[0]}`,
-    ),
-    [
-      `GET /center-auth-server/${APP_CODE}/cas/login`,
-      `GET /center-auth-server/${APP_CODE}/cas/login`,
-      "POST /center-auth-server/sso/doLogin",
-      `GET /center-auth-server/${APP_CODE}/cas/login`,
-      "GET /center-auth-server/cas/serviceValidate",
-    ],
-  );
-});
+      });
+      assert.equal(identity.schoolUid, TEST_ACCOUNT);
+      assert.equal(identity.studentStatus, "active");
+      assert.deepEqual(
+        requests.map((r) => `${r.method} ${r.pathWithQuery.split("?")[0]}`),
+        [
+          `GET /center-auth-server/${APP_CODE}/cas/login`,
+          `GET /center-auth-server/${APP_CODE}/cas/login`,
+          "POST /center-auth-server/sso/doLogin",
+          `GET /center-auth-server/${APP_CODE}/cas/login`,
+          "GET /center-auth-server/cas/serviceValidate",
+        ],
+      );
+    },
+    { loginPageFailures: 1 },
+  ));
 
 describe("CqutCampusVerifierProvider rejects untrusted CAS ticket results without leaking secrets", () => {
-  const cases: Array<{
-    name: string;
-    account?: string;
-    options: CasServerOptions;
-    errorType: typeof RetryableProviderError | typeof IdentityCoreError;
-  }> = [
-    {
-      name: "missing service ticket",
-      options: { issueTicket: false },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "authentication failure",
-      options: {
+  test.each<
+    [
+      string,
+      CasServerOptions,
+      typeof RetryableProviderError | typeof IdentityCoreError,
+    ]
+  >([
+    ["missing service ticket", { issueTicket: false }, RetryableProviderError],
+    [
+      "authentication failure",
+      {
         validationXml: casResponse(
           `<cas:authenticationFailure code="INVALID_TICKET">invalid</cas:authenticationFailure>`,
         ),
       },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "malformed XML",
-      options: {
-        validationXml: `<cas:serviceResponse xmlns:cas="${CAS_NAMESPACE}">`,
-      },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "oversized XML",
-      options: { validationXml: "x".repeat(65 * 1024) },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "doctype",
-      options: {
-        validationXml: `<!DOCTYPE serviceResponse>${createSuccessXml()}`,
-      },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "missing user",
-      options: {
+      RetryableProviderError,
+    ],
+    [
+      "malformed XML",
+      { validationXml: `<cas:serviceResponse xmlns:cas="${CAS_NAMESPACE}">` },
+      RetryableProviderError,
+    ],
+    [
+      "oversized XML",
+      { validationXml: "x".repeat(65 * 1024) },
+      RetryableProviderError,
+    ],
+    [
+      "doctype",
+      { validationXml: `<!DOCTYPE serviceResponse>${createSuccessXml()}` },
+      RetryableProviderError,
+    ],
+    [
+      "missing user",
+      {
         validationXml: casResponse(
           `<cas:authenticationSuccess><cas:uid>${TEST_ACCOUNT}</cas:uid></cas:authenticationSuccess>`,
         ),
       },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "duplicate user",
-      options: {
+      RetryableProviderError,
+    ],
+    [
+      "duplicate user",
+      {
         validationXml: casResponse(
-          `<cas:authenticationSuccess>` +
-            `<cas:user>${TEST_ACCOUNT}</cas:user>` +
-            `<cas:user>${TEST_ACCOUNT}</cas:user>` +
-            `</cas:authenticationSuccess>`,
+          `<cas:authenticationSuccess><cas:user>${TEST_ACCOUNT}</cas:user><cas:user>${TEST_ACCOUNT}</cas:user></cas:authenticationSuccess>`,
         ),
       },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "conflicting UID",
-      options: { uid: "different-account" },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "conflicting user_code",
-      options: { userCode: "different-account" },
-      errorType: RetryableProviderError,
-    },
-    {
-      name: "CAS user differs from requested account",
-      account: TEST_ACCOUNT,
-      options: { user: "different-account" },
-      errorType: IdentityCoreError,
-    },
-    {
-      name: "validation service failure",
-      options: { validationStatus: 503 },
-      errorType: RetryableProviderError,
-    },
-  ];
-
-  for (const testCase of cases) {
-    test(testCase.name, async () => {
-      const upstream = await startCasServer(testCase.options);
-      const provider = createProvider(upstream.baseUrl);
-      try {
-        await assert.rejects(
-          provider.verifyCredentials({
-            account: testCase.account ?? TEST_ACCOUNT,
-            password: TEST_PASSWORD,
-          }),
-          (error: unknown) => {
-            assert.ok(error instanceof testCase.errorType);
-            assert.doesNotMatch(
-              error.message,
-              new RegExp(`${TEST_TICKET}|${TEST_AUTH_SERVER_TOKEN}`),
-            );
-            return true;
-          },
-        );
-        assert.ok(
-          upstream.requests.filter((item) =>
-            item.pathWithQuery.startsWith(
-              "/center-auth-server/cas/serviceValidate",
-            ),
-          ).length <= 1,
-        );
-      } finally {
-        await upstream.close();
-      }
-    });
-  }
+      RetryableProviderError,
+    ],
+    ["conflicting UID", { uid: "different-account" }, RetryableProviderError],
+    [
+      "conflicting user_code",
+      { userCode: "different-account" },
+      RetryableProviderError,
+    ],
+    [
+      "CAS user differs from requested account",
+      { user: "different-account" },
+      IdentityCoreError,
+    ],
+    [
+      "validation service failure",
+      { validationStatus: 503 },
+      RetryableProviderError,
+    ],
+  ])("%s", (_name, options, errorType) =>
+    withCasServer(async ({ provider, requests }) => {
+      await assert.rejects(
+        provider.verifyCredentials({
+          account: TEST_ACCOUNT,
+          password: TEST_PASSWORD,
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof errorType);
+          assert.doesNotMatch(
+            error.message,
+            new RegExp(`${TEST_TICKET}|${TEST_AUTH_SERVER_TOKEN}`),
+          );
+          return true;
+        },
+      );
+      assert.ok(
+        requests.filter((r) =>
+          r.pathWithQuery.startsWith("/center-auth-server/cas/serviceValidate"),
+        ).length <= 1,
+      );
+    }, options),
+  );
 });
