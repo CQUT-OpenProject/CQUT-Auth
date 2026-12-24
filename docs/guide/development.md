@@ -14,13 +14,15 @@ vp install     # 按 pnpm-lock.yaml 安装依赖
 
 `.node-version` 固定日常开发、CI 和容器构建使用的 Node.js 24.21.0；`package.json` 的 `engines.node` 声明应用支持 Node.js 24 及以上版本。升级 Node.js 时应先修改 `.node-version`，再完整运行下方检查。
 
+用 `vp --version` 查看全局和项目版本。升级 Vite+ 时，用 `vp toolchain vite-plus-core --global` 核对目标 CLI 配套的核心版本。同步更新 `pnpm-workspace.yaml` 中的两个版本号和 Dockerfile 的基础镜像，再用 `vp install` 更新锁文件。
+
 ## 常用命令
 
 ```bash
 vp run dev               # 监听服务端和管理后台构建
 vp test                  # 运行服务端与前端测试
 vp test --project server # 仅运行服务端测试
-vp test --project web    # 仅运行管理后台测试
+vp test --project web    # 运行 API、认证提供器和开发代理测试
 vp run check             # 格式、lint、类型和环境来源检查
 vp run build             # 构建服务端与管理后台到 dist/
 vp fmt                   # 使用 Oxfmt 格式化仓库
@@ -43,7 +45,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
   vp test --project server
 ```
 
-管理后台生产构建使用 Vite 8 / Rolldown 的 `codeSplitting.groups` 拆分 React、Ant Design、Refine 等依赖。调整依赖或分包规则后，运行 `vp run build:ui` 并确认没有大 chunk 警告。
+管理后台生产构建使用 Vite 8 / Rolldown 的 `codeSplitting.groups` 拆分 React 和 Refine 等依赖。调整依赖或分包规则后，运行 `vp run build:ui` 并确认没有大 chunk 警告。
 
 ## 提交前检查
 

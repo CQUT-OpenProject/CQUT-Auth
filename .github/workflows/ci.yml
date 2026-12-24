@@ -59,7 +59,7 @@ jobs:
         if: always()
         run: docker rm --force cqut-auth-postgres-ci || true
 
-  ui-tests:
+  web-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

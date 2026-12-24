@@ -2,7 +2,7 @@
 
 <div align="center">
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-24+-green.svg?style=flat" alt="Node.js 24+"></a>
-  <a href="https://viteplus.dev/"><img src="https://img.shields.io/badge/Vite+-1.0.0-purple.svg?style=flat" alt="Vite+"></a>
+  <a href="https://viteplus.dev/"><img src="https://img.shields.io/badge/Vite+-1.12.0-purple.svg?style=flat" alt="Vite+"></a>
   <a href="https://cqut-openproject.github.io/CQUT-Auth/"><img src="https://img.shields.io/badge/Docs-VitePress-646cff.svg?style=flat" alt="Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat" alt="License: MIT"></a>
 </div>
