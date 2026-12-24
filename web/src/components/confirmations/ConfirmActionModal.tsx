@@ -1,20 +1,18 @@
-import React, { useState, useEffect } from "react";
-import { Modal, Input, Typography, Space, Alert } from "antd";
+import React, { useEffect, useState } from "react";
+import { Alert, Input, Modal, Space, Typography } from "antd";
 
 const { Text } = Typography;
 
-interface ConfirmActionModalProps {
+export const ConfirmActionModal: React.FC<{
   title: string;
   visible: boolean;
   content: string;
-  expectedValue: string; // e.g. clientId or client displayName
+  expectedValue: string;
   confirmPlaceholder?: string;
   onConfirm: () => Promise<void>;
   onCancel: () => void;
   confirmDanger?: boolean;
-}
-
-export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
+}> = ({
   title,
   visible,
   content,
@@ -28,9 +26,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (visible) {
-      setInputValue("");
-    }
+    if (visible) setInputValue("");
   }, [visible]);
 
   const handleOk = async () => {
@@ -47,7 +43,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
     <Modal
       title={title}
       open={visible}
-      onOk={handleOk}
+      onOk={() => void handleOk()}
       onCancel={onCancel}
       okText={title}
       cancelText="取消"
@@ -58,7 +54,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
       okButtonProps={{
         danger: confirmDanger,
         disabled: inputValue !== expectedValue,
-        loading: loading,
+        loading,
       }}
       destroyOnHidden
     >

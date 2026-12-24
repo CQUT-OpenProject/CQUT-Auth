@@ -1,50 +1,38 @@
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import {
-  Modal,
-  Button,
   Alert,
-  Space,
-  Typography,
   App as AntdApp,
+  Button,
+  Modal,
+  Space,
   theme,
+  Typography,
 } from "antd";
 import { CopyOutlined } from "@ant-design/icons";
 
 const { Text, Paragraph } = Typography;
 
-interface OneTimeSecretModalProps {
+export const OneTimeSecretModal: React.FC<{
   secret: string | null;
   clientId: string | null;
   onClose: () => void;
-}
-
-export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
-  secret,
-  clientId,
-  onClose,
-}) => {
+}> = ({ secret, clientId, onClose }) => {
   const { message } = AntdApp.useApp();
   const { token } = theme.useToken();
   const [localSecret, setLocalSecret] = useState<string | null>(null);
 
-  // Sync to local state when opened, and clear immediately upon close or unmount
   useEffect(() => {
-    if (secret) {
-      setLocalSecret(secret);
-    }
-    return () => {
-      setLocalSecret(null);
-    };
+    if (secret) setLocalSecret(secret);
+    return () => setLocalSecret(null);
   }, [secret]);
 
   const handleCopy = async () => {
-    if (localSecret) {
-      try {
-        await navigator.clipboard.writeText(localSecret);
-        message.success("已复制客户端密钥");
-      } catch {
-        message.error("无法访问剪贴板，请手动复制密钥。");
-      }
+    if (!localSecret) return;
+    try {
+      await navigator.clipboard.writeText(localSecret);
+      message.success("已复制客户端密钥");
+    } catch {
+      message.error("无法访问剪贴板，请手动复制密钥。");
     }
   };
 
@@ -56,14 +44,14 @@ export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
   return (
     <Modal
       title="保存客户端密钥"
-      open={!!secret}
+      open={Boolean(secret)}
       onCancel={handleClose}
       footer={[
         <Button
           key="copy"
           type="dashed"
           icon={<CopyOutlined />}
-          onClick={handleCopy}
+          onClick={() => void handleCopy()}
         >
           复制密钥
         </Button>,

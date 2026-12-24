@@ -1,21 +1,22 @@
-import React, { useState, useMemo } from "react";
+import React, { useMemo, useState } from "react";
+import { useNavigate } from "react-router";
+import { useList } from "@refinedev/core";
 import {
-  Table,
   Button,
   Card,
   Input,
   Select,
-  Space,
-  Typography,
   Skeleton,
+  Space,
+  Table,
   Tag,
+  Typography,
 } from "antd";
-import { PlusOutlined, EyeOutlined, SearchOutlined } from "@ant-design/icons";
+import { EyeOutlined, PlusOutlined, SearchOutlined } from "@ant-design/icons";
 import { useProject } from "../../contexts/project-context";
-import { useList } from "@refinedev/core";
 import { ClientStatusTag } from "../../components/status/Tags";
-import { useNavigate } from "react-router";
 import { useBreakpoint } from "../../hooks/useBreakpoint";
+import { clientPath, projectPath } from "../../api/client";
 import type { Client } from "../../api/types";
 
 const { Text } = Typography;
@@ -24,51 +25,32 @@ export const ClientList: React.FC = () => {
   const { activeProject } = useProject();
   const navigate = useNavigate();
   const { isMobile } = useBreakpoint();
-
-  // Search & Filter State
   const [searchText, setSearchText] = useState("");
-  const [clientTypeFilter, setClientTypeFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-
+  const [clientTypeFilter, setClientTypeFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
   const projectId = activeProject?.projectId;
 
   const { query, result } = useList<Client>({
     resource: "clients",
     meta: { projectId },
-    queryOptions: {
-      enabled: !!projectId,
-    },
+    queryOptions: { enabled: Boolean(projectId) },
   });
 
-  const clients = result.data;
-  const isLoading = query.isLoading;
-
-  // Filter logic on client-side
   const filteredClients = useMemo(() => {
-    return clients.filter((client) => {
-      const matchSearch =
-        client.displayName.toLowerCase().includes(searchText.toLowerCase()) ||
-        client.clientId.toLowerCase().includes(searchText.toLowerCase());
+    const q = searchText.toLowerCase();
+    return result.data.filter(
+      (c) =>
+        (c.displayName.toLowerCase().includes(q) ||
+          c.clientId.toLowerCase().includes(q)) &&
+        (clientTypeFilter === "all" || c.clientType === clientTypeFilter) &&
+        (statusFilter === "all" || c.lifecycleStatus === statusFilter),
+    );
+  }, [result.data, searchText, clientTypeFilter, statusFilter]);
 
-      const matchType =
-        clientTypeFilter === "all" || client.clientType === clientTypeFilter;
+  if (!activeProject) return <Card loading title="项目信息正在加载" />;
 
-      let matchStatus = true;
-      if (statusFilter !== "all") {
-        if (statusFilter === "active") {
-          matchStatus = client.lifecycleStatus === "active";
-        } else if (statusFilter === "disabled") {
-          matchStatus = client.lifecycleStatus === "disabled";
-        }
-      }
-
-      return matchSearch && matchType && matchStatus;
-    });
-  }, [clients, searchText, clientTypeFilter, statusFilter]);
-
-  if (!activeProject) {
-    return <Card loading title="项目信息正在加载" />;
-  }
+  const openClient = (clientId: string) =>
+    void navigate(clientPath(activeProject.projectId, clientId, "/overview"));
 
   const columns = [
     {
@@ -77,14 +59,7 @@ export const ClientList: React.FC = () => {
       key: "displayName",
       render: (text: string, record: Client) => (
         <Space orientation="vertical" size={0}>
-          <Typography.Link
-            onClick={() =>
-              navigate(
-                `/projects/${encodeURIComponent(activeProject.projectId)}/clients/${encodeURIComponent(record.clientId)}/overview`,
-              )
-            }
-            strong
-          >
+          <Typography.Link onClick={() => openClient(record.clientId)} strong>
             {text}
           </Typography.Link>
           <Text code style={{ fontSize: "12px" }}>
@@ -102,7 +77,7 @@ export const ClientList: React.FC = () => {
     {
       title: "状态",
       key: "status",
-      render: (_: any, record: Client) => (
+      render: (_: unknown, record: Client) => (
         <ClientStatusTag status={record.lifecycleStatus} />
       ),
     },
@@ -111,52 +86,43 @@ export const ClientList: React.FC = () => {
       dataIndex: "updatedAt",
       key: "updatedAt",
       render: (text: string) =>
-        new Date(text).toLocaleString("zh-CN", {
-          timeZone: "Asia/Shanghai",
-        }),
+        new Date(text).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" }),
     },
     {
       title: "操作",
       key: "action",
-      render: (_: any, record: Client) => (
+      render: (_: unknown, record: Client) => (
         <Button
           type="primary"
           ghost
           icon={<EyeOutlined />}
-          onClick={() =>
-            navigate(
-              `/projects/${encodeURIComponent(activeProject.projectId)}/clients/${encodeURIComponent(record.clientId)}/overview`,
-            )
-          }
+          onClick={() => openClient(record.clientId)}
           size={isMobile ? "small" : "medium"}
         >
           {isMobile ? "查看" : "查看详情"}
         </Button>
       ),
     },
-  ].filter((col) => {
-    // Hide non-essential columns on mobile
-    if (isMobile && col.key === "clientType") return false;
-    if (isMobile && col.key === "updatedAt") return false;
-    return true;
-  });
+  ].filter(
+    (col) => !isMobile || (col.key !== "clientType" && col.key !== "updatedAt"),
+  );
 
-  const canWriteClient = activeProject.capabilities.includes("write_client");
-  const isArchived = activeProject.status === "archived";
+  const canCreate =
+    activeProject.capabilities.includes("write_client") &&
+    activeProject.projectId !== "system" &&
+    activeProject.status !== "archived";
 
   return (
     <Card
       title="OIDC 客户端"
       extra={
-        canWriteClient &&
-        activeProject.projectId !== "system" &&
-        !isArchived && (
+        canCreate && (
           <Button
             type="primary"
             icon={<PlusOutlined />}
             onClick={() =>
-              navigate(
-                `/projects/${encodeURIComponent(activeProject.projectId)}/clients/new`,
+              void navigate(
+                projectPath(activeProject.projectId, "/clients/new"),
               )
             }
           >
@@ -203,7 +169,7 @@ export const ClientList: React.FC = () => {
           />
         </Space>
 
-        {isLoading ? (
+        {query.isLoading ? (
           <Skeleton active paragraph={{ rows: 5 }} />
         ) : (
           <Table
@@ -212,9 +178,7 @@ export const ClientList: React.FC = () => {
             rowKey="clientId"
             pagination={{ pageSize: isMobile ? 5 : 10 }}
             scroll={{ x: isMobile ? "max-content" : undefined }}
-            locale={{
-              emptyText: "暂无符合筛选条件的客户端",
-            }}
+            locale={{ emptyText: "暂无符合筛选条件的客户端" }}
           />
         )}
       </Space>

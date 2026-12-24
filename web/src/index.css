@@ -172,11 +172,15 @@ select,
     max-width: none;
   }
 
+  .ant-btn {
+    min-height: 44px;
+  }
+
+  .ant-btn.ant-btn-icon-only,
   .responsive-uri-row .ant-btn,
   .responsive-form-actions .ant-btn,
   .ant-modal-footer .ant-btn {
     min-width: 44px;
-    min-height: 44px;
   }
 
   .client-create-steps {
@@ -187,9 +191,13 @@ select,
     font-size: 13px;
   }
 
-  .responsive-form-actions {
+  .responsive-form-actions,
+  .responsive-setting-test {
     display: flex !important;
     flex-wrap: wrap;
+  }
+
+  .responsive-form-actions {
     gap: 8px !important;
   }
 
@@ -201,24 +209,11 @@ select,
     grid-template-columns: minmax(0, 1fr) !important;
   }
 
-  .responsive-setting-test {
-    display: flex !important;
-    flex-wrap: wrap;
-    width: 100%;
-  }
-
+  .responsive-setting-test,
   .responsive-setting-test > .ant-space-item:first-child,
   .responsive-setting-test .ant-form-item,
   .responsive-setting-test .ant-input {
     width: 100%;
-  }
-
-  .ant-btn {
-    min-height: 44px;
-  }
-
-  .ant-btn.ant-btn-icon-only {
-    min-width: 44px;
   }
 
   .ant-input,
@@ -283,10 +278,6 @@ select,
 
   .ant-descriptions-view {
     overflow-x: auto;
-  }
-
-  .revision-diff-grid {
-    row-gap: 12px;
   }
 }
 

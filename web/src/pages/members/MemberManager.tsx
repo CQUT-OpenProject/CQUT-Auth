@@ -1,30 +1,35 @@
-import { projectRoles } from "../project-roles";
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useState } from "react";
+import { useGetIdentity } from "@refinedev/core";
 import {
-  Table,
+  Alert,
+  App as AntdApp,
   Button,
   Card,
   Form,
   Input,
+  Modal,
   Select,
   Space,
-  Modal,
+  Table,
   Typography,
-  App as AntdApp,
 } from "antd";
 import {
-  PlusOutlined,
   DeleteOutlined,
-  SwapOutlined,
   ExclamationCircleOutlined,
+  PlusOutlined,
+  SwapOutlined,
 } from "@ant-design/icons";
+import { projectRoles } from "../project-roles";
 import { useProject } from "../../contexts/project-context";
-import { request } from "../../api/client";
-import { useGetIdentity } from "@refinedev/core";
+import {
+  errorMessage,
+  jsonRequest,
+  projectPath,
+  request,
+} from "../../api/client";
 import type { ProjectMember, User } from "../../api/types";
 
 const { Text } = Typography;
-
 const roleOptions = Object.entries(projectRoles).map(([value, label]) => ({
   value,
   label,
@@ -37,7 +42,6 @@ export const MemberManager: React.FC = () => {
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [loading, setLoading] = useState(true);
   const [addForm] = Form.useForm();
-  const [transferVisible, setTransferVisible] = useState(false);
   const [selectedMember, setSelectedMember] = useState<ProjectMember | null>(
     null,
   );
@@ -47,11 +51,11 @@ export const MemberManager: React.FC = () => {
     setLoading(true);
     try {
       const data = await request<{ members: ProjectMember[] }>(
-        `/projects/${encodeURIComponent(activeProject.projectId)}/members`,
+        projectPath(activeProject.projectId, "/members"),
       );
       setMembers(data.members);
-    } catch (error: any) {
-      message.error(error.message || "获取成员列表失败");
+    } catch (error) {
+      message.error(errorMessage(error, "获取成员列表失败"));
     } finally {
       setLoading(false);
     }
@@ -61,49 +65,27 @@ export const MemberManager: React.FC = () => {
     void fetchMembers();
   }, [activeProject]);
 
-  if (!activeProject) {
-    return <Card loading title="项目信息正在加载" />;
-  }
+  if (!activeProject) return <Card loading title="项目信息正在加载" />;
 
-  const handleAdd = async (values: any) => {
+  const mutateMembers = async (
+    suffix: string,
+    method: "POST" | "PATCH" | "DELETE",
+    body: Record<string, unknown>,
+    successMsg: string,
+    failMsg: string,
+    onSuccess?: () => void,
+  ) => {
     try {
-      await request(
-        `/projects/${encodeURIComponent(activeProject.projectId)}/members`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            subjectId: values.subjectId,
-            role: values.role,
-            expectedProjectVersion: activeProject.version,
-          }),
-        },
-      );
-      message.success("已添加成员");
-      addForm.resetFields();
+      await jsonRequest(projectPath(activeProject.projectId, suffix), method, {
+        ...body,
+        expectedProjectVersion: activeProject.version,
+      });
+      message.success(successMsg);
+      onSuccess?.();
       await refreshProjects();
       await fetchMembers();
-    } catch (error: any) {
-      message.error(error.message || "添加成员失败");
-    }
-  };
-
-  const handleRoleChange = async (subjectId: string, role: string) => {
-    try {
-      await request(
-        `/projects/${encodeURIComponent(activeProject.projectId)}/members/${encodeURIComponent(subjectId)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            role,
-            expectedProjectVersion: activeProject.version,
-          }),
-        },
-      );
-      message.success("已更新角色");
-      await refreshProjects();
-      await fetchMembers();
-    } catch (error: any) {
-      message.error(error.message || "修改角色失败");
+    } catch (error) {
+      message.error(errorMessage(error, failMsg));
     }
   };
 
@@ -115,54 +97,20 @@ export const MemberManager: React.FC = () => {
       okText: "移除成员",
       okButtonProps: { danger: true },
       cancelText: "取消",
-      onOk: async () => {
-        try {
-          await request(
-            `/projects/${encodeURIComponent(activeProject.projectId)}/members/${encodeURIComponent(subjectId)}`,
-            {
-              method: "DELETE",
-              body: JSON.stringify({
-                expectedProjectVersion: activeProject.version,
-              }),
-            },
-          );
-          message.success("成员已成功移除。");
-          await refreshProjects();
-          await fetchMembers();
-        } catch (error: any) {
-          message.error(error.message || "移除成员失败");
-        }
-      },
+      onOk: () =>
+        mutateMembers(
+          `/members/${encodeURIComponent(subjectId)}`,
+          "DELETE",
+          {},
+          "成员已成功移除。",
+          "移除成员失败",
+        ),
     });
   };
 
-  const handleTransfer = async () => {
-    if (!selectedMember) return;
-    try {
-      await request(
-        `/projects/${encodeURIComponent(activeProject.projectId)}/ownership/transfer`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            fromSubjectId: identity?.subjectId,
-            toSubjectId: selectedMember.subjectId,
-            expectedProjectVersion: activeProject.version,
-          }),
-        },
-      );
-      message.success("已转移项目所有权。你的角色已变更为维护者。");
-      setTransferVisible(false);
-      setSelectedMember(null);
-      await refreshProjects();
-      await fetchMembers();
-    } catch (error: any) {
-      message.error(error.message || "所有权转移失败");
-    }
-  };
-
-  const canManageMembers =
-    activeProject.capabilities.includes("manage_members");
-  const isArchived = activeProject.status === "archived";
+  const canManage =
+    activeProject.capabilities.includes("manage_members") &&
+    activeProject.status !== "archived";
 
   const columns = [
     {
@@ -175,40 +123,38 @@ export const MemberManager: React.FC = () => {
       title: "角色",
       dataIndex: "role",
       key: "role",
-      render: (role: ProjectMember["role"], record: ProjectMember) => {
-        if (!canManageMembers || isArchived) {
-          return projectRoles[role];
-        }
-        return (
+      render: (role: ProjectMember["role"], record: ProjectMember) =>
+        canManage ? (
           <Select
             aria-label={`${record.subjectId} 角色`}
             value={role}
-            onChange={(val) => handleRoleChange(record.subjectId, val)}
+            onChange={(val) =>
+              void mutateMembers(
+                `/members/${encodeURIComponent(record.subjectId)}`,
+                "PATCH",
+                { role: val },
+                "已更新角色",
+                "修改角色失败",
+              )
+            }
             style={{ width: 130 }}
             options={roleOptions}
           />
-        );
-      },
+        ) : (
+          projectRoles[role]
+        ),
     },
     {
       title: "操作",
       key: "action",
-      render: (_: any, record: ProjectMember) => {
-        if (!canManageMembers || isArchived) return null;
-
-        const isCurrentProjectOwner = activeProject.role === "owner";
-        const isTargetOwner = record.role === "owner";
-
-        return (
+      render: (_: unknown, record: ProjectMember) =>
+        !canManage ? null : (
           <Space>
-            {isCurrentProjectOwner && !isTargetOwner && (
+            {activeProject.role === "owner" && record.role !== "owner" && (
               <Button
                 type="default"
                 icon={<SwapOutlined />}
-                onClick={() => {
-                  setSelectedMember(record);
-                  setTransferVisible(true);
-                }}
+                onClick={() => setSelectedMember(record)}
               >
                 转移所有权
               </Button>
@@ -222,21 +168,29 @@ export const MemberManager: React.FC = () => {
               删除
             </Button>
           </Space>
-        );
-      },
+        ),
     },
   ];
 
   return (
     <Card title="项目成员管理">
       <Space orientation="vertical" style={{ width: "100%" }} size="large">
-        {canManageMembers && !isArchived && (
+        {canManage && (
           <Card type="inner" title="添加项目成员">
             <Form
               className="responsive-inline-form"
               form={addForm}
               layout="inline"
-              onFinish={handleAdd}
+              onFinish={(values: { subjectId: string; role: string }) =>
+                void mutateMembers(
+                  "/members",
+                  "POST",
+                  { subjectId: values.subjectId, role: values.role },
+                  "已添加成员",
+                  "添加成员失败",
+                  () => addForm.resetFields(),
+                )
+              }
             >
               <Form.Item
                 label="Subject ID"
@@ -276,12 +230,23 @@ export const MemberManager: React.FC = () => {
 
       <Modal
         title="转移项目所有权"
-        open={transferVisible}
-        onCancel={() => {
-          setTransferVisible(false);
-          setSelectedMember(null);
-        }}
-        onOk={handleTransfer}
+        open={selectedMember !== null}
+        onCancel={() => setSelectedMember(null)}
+        onOk={() =>
+          selectedMember
+            ? mutateMembers(
+                "/ownership/transfer",
+                "POST",
+                {
+                  fromSubjectId: identity?.subjectId,
+                  toSubjectId: selectedMember.subjectId,
+                },
+                "已转移项目所有权。你的角色已变更为维护者。",
+                "所有权转移失败",
+                () => setSelectedMember(null),
+              )
+            : undefined
+        }
         okText="确认转移"
         okButtonProps={{ danger: true }}
       >
@@ -306,4 +271,3 @@ export const MemberManager: React.FC = () => {
     </Card>
   );
 };
-import { Alert } from "antd";

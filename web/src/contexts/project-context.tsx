@@ -1,15 +1,12 @@
-import React, { createContext, useContext, useState, useEffect } from "react";
+import React, { createContext, useContext, useEffect, useState } from "react";
+import { useLocation } from "react-router";
 import type { Project } from "../api/types";
 import { request } from "../api/client";
-import { setActiveProjectForAccessControl } from "../app/providers/access-control-provider";
-import { useLocation } from "react-router";
 
-const SYSTEM_PROJECT_ID = "system";
-
-function projectIdFromPath(pathname: string) {
+const projectIdFromPath = (pathname: string) => {
   const match = pathname.match(/^\/projects\/([^/]+)/);
   return match?.[1] ? decodeURIComponent(match[1]) : undefined;
-}
+};
 
 interface ProjectContextType {
   projects: Project[];
@@ -29,25 +26,18 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   const [loading, setLoading] = useState(true);
   const location = useLocation();
 
-  const activate = (project: Project | null) => {
-    setActiveProject(project);
-    setActiveProjectForAccessControl(project);
-  };
-
   const refreshProjects = async () => {
     setLoading(true);
     try {
-      const data = await request<{ projects: Project[] }>("/projects");
-      setProjects(data.projects);
-      const routeProjectId = projectIdFromPath(location.pathname);
-      activate(
-        data.projects.find((project) => project.projectId === routeProjectId) ??
-          data.projects.find(
-            (project) => project.projectId === activeProject?.projectId,
-          ) ??
-          data.projects.find(
-            (project) => project.projectId !== SYSTEM_PROJECT_ID,
-          ) ??
+      const { projects: list } = await request<{ projects: Project[] }>(
+        "/projects",
+      );
+      setProjects(list);
+      const routeId = projectIdFromPath(location.pathname);
+      setActiveProject(
+        list.find((p) => p.projectId === routeId) ??
+          list.find((p) => p.projectId === activeProject?.projectId) ??
+          list.find((p) => p.projectId !== "system") ??
           null,
       );
     } catch (error) {
@@ -57,20 +47,18 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   };
 
-  const selectProject = (projectId: string) => {
-    const project = projects.find((p) => p.projectId === projectId) ?? null;
-    activate(project);
-  };
+  const selectProject = (projectId: string) =>
+    setActiveProject(projects.find((p) => p.projectId === projectId) ?? null);
 
   useEffect(() => {
     void refreshProjects();
   }, []);
 
   useEffect(() => {
-    const routeProjectId = projectIdFromPath(location.pathname);
-    if (!routeProjectId || routeProjectId === activeProject?.projectId) return;
-    const project = projects.find((item) => item.projectId === routeProjectId);
-    if (project) activate(project);
+    const routeId = projectIdFromPath(location.pathname);
+    if (!routeId || routeId === activeProject?.projectId) return;
+    const project = projects.find((item) => item.projectId === routeId);
+    if (project) setActiveProject(project);
   }, [location.pathname, projects]);
 
   return (

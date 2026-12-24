@@ -5,9 +5,7 @@ import type { AuthContext } from "../../api/types";
 export const authProvider: AuthProvider = {
   login: async ({ account, password }) => {
     try {
-      // The login CSRF token is bound to the anonymous nonce cookie. Refresh it
-      // immediately before submitting so a stale page or an earlier provider
-      // call cannot submit without the matching header.
+      // Refresh anonymous nonce-bound CSRF token right before submitting.
       const context = await request<AuthContext>("/auth/context");
       setCsrfToken(context.csrfToken);
       const data = await request<AuthContext>("/auth/login", {
@@ -16,16 +14,10 @@ export const authProvider: AuthProvider = {
       });
       if (data.authenticated) {
         setCsrfToken(data.csrfToken);
-        return {
-          success: true,
-          redirectTo: "/projects",
-        };
+        return { success: true, redirectTo: "/projects" };
       }
-      return {
-        success: false,
-        error: new Error("登录失败"),
-      };
-    } catch (error: any) {
+      return { success: false, error: new Error("登录失败") };
+    } catch (error) {
       return {
         success: false,
         error: error instanceof Error ? error : new Error("登录失败"),
@@ -40,48 +32,30 @@ export const authProvider: AuthProvider = {
     } finally {
       setCsrfToken(undefined);
     }
-    return {
-      success: true,
-      redirectTo: "/login",
-    };
+    return { success: true, redirectTo: "/login" };
   },
   check: async () => {
     try {
       const data = await request<AuthContext>("/auth/context");
       setCsrfToken(data.csrfToken);
-      if (data.authenticated) {
-        return {
-          authenticated: true,
-        };
-      }
-      return {
-        authenticated: false,
-        redirectTo: "/login",
-      };
+      return data.authenticated
+        ? { authenticated: true }
+        : { authenticated: false, redirectTo: "/login" };
     } catch {
-      return {
-        authenticated: false,
-        redirectTo: "/login",
-      };
+      return { authenticated: false, redirectTo: "/login" };
     }
   },
   onError: async (error: any) => {
     if (error?.status === 401) {
       setCsrfToken(undefined);
-      return {
-        logout: true,
-        redirectTo: "/login",
-      };
+      return { logout: true, redirectTo: "/login" };
     }
     return { error };
   },
   getIdentity: async () => {
     try {
       const data = await request<AuthContext>("/auth/context");
-      if (data.authenticated) {
-        return data.user;
-      }
-      return null;
+      return data.authenticated ? data.user : null;
     } catch {
       return null;
     }

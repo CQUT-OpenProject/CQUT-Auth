@@ -14,6 +14,15 @@ export function getCsrfToken() {
   return csrfToken;
 }
 
+export const projectPath = (projectId: string, suffix = "") =>
+  `/projects/${encodeURIComponent(projectId)}${suffix}`;
+
+export const clientPath = (projectId: string, clientId: string, suffix = "") =>
+  `${projectPath(projectId, "/clients/")}${encodeURIComponent(clientId)}${suffix}`;
+
+export const errorMessage = (error: unknown, fallback: string) =>
+  error instanceof Error && error.message ? error.message : fallback;
+
 function isMutation(options: RequestInit) {
   const method = (options.method ?? "GET").toUpperCase();
   return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
@@ -45,9 +54,7 @@ async function executeRequest<T>(
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  if (csrfToken) {
-    headers.set("X-CSRF-Token", csrfToken);
-  }
+  if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
 
   const response = await fetch(`${managementApiBase}${path}`, {
     ...options,
@@ -75,11 +82,9 @@ async function executeRequest<T>(
     );
   }
 
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  return (await response.json()) as T;
+  return response.status === 204
+    ? (undefined as T)
+    : ((await response.json()) as T);
 }
 
 async function refreshCsrfContext() {
@@ -115,10 +120,19 @@ export async function request<T>(
   try {
     return await executeRequest<T>(path, options);
   } catch (error) {
-    if (!canRefresh || !isCsrfValidationError(error)) {
-      throw error;
-    }
+    if (!canRefresh || !isCsrfValidationError(error)) throw error;
     await refreshCsrfContext();
     return executeRequest<T>(path, options);
   }
+}
+
+export function jsonRequest<T = void>(
+  path: string,
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
+  body?: unknown,
+): Promise<T> {
+  return request<T>(
+    path,
+    body === undefined ? { method } : { method, body: JSON.stringify(body) },
+  );
 }

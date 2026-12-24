@@ -1,13 +1,10 @@
-import React, { createContext, useContext, useState, useEffect } from "react";
+import React, { createContext, useContext, useEffect, useState } from "react";
 
 export type ThemeMode = "light" | "dark";
 
-interface ThemeContextType {
-  themeMode: ThemeMode;
-  toggleTheme: () => void;
-}
-
-const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
+const ThemeContext = createContext<
+  { themeMode: ThemeMode; toggleTheme: () => void } | undefined
+>(undefined);
 
 export const ThemeModeProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
@@ -15,30 +12,21 @@ export const ThemeModeProvider: React.FC<{ children: React.ReactNode }> = ({
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("themeMode");
     if (saved === "light" || saved === "dark") return saved;
-    // default to user's system preference
-    if (
-      window.matchMedia &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches
-    ) {
-      return "dark";
-    }
-    return "light";
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
   });
 
   useEffect(() => {
     localStorage.setItem("themeMode", themeMode);
-    if (themeMode === "dark") {
-      document.body.classList.add("dark-theme");
-      document.documentElement.setAttribute("data-theme", "dark");
-    } else {
-      document.body.classList.remove("dark-theme");
-      document.documentElement.removeAttribute("data-theme");
-    }
+    const isDark = themeMode === "dark";
+    document.body.classList.toggle("dark-theme", isDark);
+    if (isDark) document.documentElement.setAttribute("data-theme", "dark");
+    else document.documentElement.removeAttribute("data-theme");
   }, [themeMode]);
 
-  const toggleTheme = () => {
+  const toggleTheme = () =>
     setThemeMode((prev) => (prev === "light" ? "dark" : "light"));
-  };
 
   return (
     <ThemeContext.Provider value={{ themeMode, toggleTheme }}>
