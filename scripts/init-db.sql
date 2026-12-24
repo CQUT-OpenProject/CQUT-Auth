@@ -4,6 +4,7 @@ drop table if exists verification_jobs;
 drop table if exists verification_requests;
 drop table if exists clients;
 
+-- SCHEMA_BEGIN
 create table if not exists subjects (
   subject_id text primary key,
   status text not null default 'active',
@@ -131,6 +132,7 @@ do $$ begin
     references oidc_client_revisions(client_id, revision_id);
 exception when duplicate_object then null;
 end $$;
+-- SCHEMA_AFTER_FK
 
 create unique index if not exists uq_oidc_client_revisions_open
 on oidc_client_revisions (client_id)
@@ -200,6 +202,13 @@ create table if not exists oidc_artifacts (
   created_at timestamptz not null default now()
 );
 
+alter table oidc_artifacts
+  add column if not exists grant_id_hash text,
+  add column if not exists client_id_hash text,
+  add column if not exists authorization_generation integer,
+  add column if not exists uid_hash text,
+  add column if not exists user_code_hash text;
+
 create index if not exists idx_oidc_artifacts_kind_expires_at
 on oidc_artifacts (kind, expires_at);
 
@@ -261,6 +270,7 @@ create table if not exists app_settings_audit_logs (
 
 create index if not exists idx_app_settings_audit_key_created
 on app_settings_audit_logs (setting_key, id desc);
+-- SCHEMA_END
 
 create extension if not exists pg_cron;
 
