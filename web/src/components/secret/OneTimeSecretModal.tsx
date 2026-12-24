@@ -1,5 +1,13 @@
 import React, { useState, useEffect } from "react";
-import { Modal, Button, Alert, Space, Typography, message, theme } from "antd";
+import {
+  Modal,
+  Button,
+  Alert,
+  Space,
+  Typography,
+  App as AntdApp,
+  theme,
+} from "antd";
 import { CopyOutlined } from "@ant-design/icons";
 
 const { Text, Paragraph } = Typography;
@@ -15,6 +23,7 @@ export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
   clientId,
   onClose,
 }) => {
+  const { message } = AntdApp.useApp();
   const { token } = theme.useToken();
   const [localSecret, setLocalSecret] = useState<string | null>(null);
 
@@ -28,10 +37,14 @@ export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
     };
   }, [secret]);
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (localSecret) {
-      void navigator.clipboard.writeText(localSecret);
-      message.success("Secret 已复制到剪贴板！");
+      try {
+        await navigator.clipboard.writeText(localSecret);
+        message.success("已复制客户端密钥");
+      } catch {
+        message.error("无法访问剪贴板，请手动复制密钥。");
+      }
     }
   };
 
@@ -42,7 +55,7 @@ export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
 
   return (
     <Modal
-      title="请保存您的 Client Secret"
+      title="保存客户端密钥"
       open={!!secret}
       onCancel={handleClose}
       footer={[
@@ -52,20 +65,20 @@ export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
           icon={<CopyOutlined />}
           onClick={handleCopy}
         >
-          复制 Secret
+          复制密钥
         </Button>,
         <Button key="close" type="primary" onClick={handleClose}>
           我已安全保存
         </Button>,
       ]}
       destroyOnHidden
-      maskClosable={false}
+      mask={{ closable: false }}
       keyboard={false}
     >
-      <Space direction="vertical" style={{ width: "100%" }} size="middle">
+      <Space orientation="vertical" style={{ width: "100%" }} size="medium">
         <Alert
-          message="警告"
-          description="该 Client Secret 仅在此处展示一次。关闭此对话框后，服务端和客户端均无法再次恢复或显示此 Secret 明文。请立即将其复制并安全保存。"
+          title="密钥仅显示一次"
+          description="关闭后无法再次查看。请先复制密钥并妥善保存。"
           type="warning"
           showIcon
         />

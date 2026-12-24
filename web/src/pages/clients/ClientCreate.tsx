@@ -9,11 +9,11 @@ import {
   Checkbox,
   Space,
   Typography,
-  List,
+  Descriptions,
   Divider,
   Switch,
   Alert,
-  message,
+  App as AntdApp,
 } from "antd";
 import {
   ArrowLeftOutlined,
@@ -22,6 +22,7 @@ import {
 } from "@ant-design/icons";
 import { useProject } from "../../contexts/project-context";
 import { useNavigate } from "react-router";
+import type { Client, ClientRevision } from "../../api/types";
 import { request } from "../../api/client";
 import { OneTimeSecretModal } from "../../components/secret/OneTimeSecretModal";
 
@@ -36,10 +37,17 @@ const clientScopes = [
 ];
 
 export const ClientCreate: React.FC = () => {
+  const { message } = AntdApp.useApp();
   const { activeProject } = useProject();
   const navigate = useNavigate();
   const [currentStep, setCurrentStep] = useState(0);
-  const [form] = Form.useForm();
+  const [form] = Form.useForm<
+    Pick<Client, "clientType" | "displayName" | "description" | "requirePkce"> &
+      Pick<
+        ClientRevision,
+        "redirectUris" | "postLogoutRedirectUris" | "scopeWhitelist"
+      >
+  >();
   const [loading, setLoading] = useState(false);
 
   // One time secret states
@@ -70,7 +78,9 @@ export const ClientCreate: React.FC = () => {
           form.setFieldValue("requirePkce", true);
         }
       } else if (currentStep === 2) {
-        await form.validateFields(["redirectUris", "postLogoutRedirectUris"]);
+        await form.validateFields(["redirectUris", "postLogoutRedirectUris"], {
+          recursive: true,
+        });
         const redirectUris = form.getFieldValue("redirectUris") || [];
         if (redirectUris.length === 0) {
           form.setFields([
@@ -119,15 +129,15 @@ export const ClientCreate: React.FC = () => {
           values.clientType === "spa" ? true : values.requirePkce !== false,
       };
 
-      const res = await request<{ client: any; clientSecret?: string }>(
-        `/projects/${encodeURIComponent(activeProject.projectId)}/clients`,
-        {
-          method: "POST",
-          body: JSON.stringify(payload),
-        },
-      );
+      const res = await request<{
+        client: Pick<Client, "clientId">;
+        clientSecret?: string;
+      }>(`/projects/${encodeURIComponent(activeProject.projectId)}/clients`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
 
-      message.success("客户端已创建并生效！");
+      message.success("客户端已创建并生效");
 
       if (res.clientSecret) {
         // Trigger one-time secret display
@@ -178,8 +188,8 @@ export const ClientCreate: React.FC = () => {
         items={[
           { title: "基本信息" },
           { title: "客户端类型" },
-          { title: "安全域名/URI" },
-          { title: "权限作用域" },
+          { title: "回调地址" },
+          { title: "访问权限" },
           { title: "确认并创建" },
         ]}
         style={{ marginBottom: "32px" }}
@@ -230,9 +240,9 @@ export const ClientCreate: React.FC = () => {
             >
               <Radio.Group style={{ width: "100%", maxWidth: 640 }}>
                 <Space
-                  direction="vertical"
+                  orientation="vertical"
                   style={{ width: "100%" }}
-                  size="middle"
+                  size="medium"
                 >
                   <Radio
                     value="web"
@@ -243,7 +253,7 @@ export const ClientCreate: React.FC = () => {
                       width: "100%",
                     }}
                   >
-                    <Space direction="vertical">
+                    <Space orientation="vertical">
                       <Text strong>Web（服务端保密客户端）</Text>
                       <Text type="secondary">
                         适用于包含后端服务的传统 Web
@@ -261,7 +271,7 @@ export const ClientCreate: React.FC = () => {
                       width: "100%",
                     }}
                   >
-                    <Space direction="vertical">
+                    <Space orientation="vertical">
                       <Text strong>SPA（前端公开客户端）</Text>
                       <Text type="secondary">
                         适用于单页应用 (React/Vue)、移动 App
@@ -289,7 +299,7 @@ export const ClientCreate: React.FC = () => {
                 type="info"
                 showIcon
                 style={{ maxWidth: 640 }}
-                message="SPA（公开客户端）必须强制使用 PKCE，不可关闭。"
+                title="公开客户端必须使用 PKCE。"
               />
             )}
           </div>
@@ -314,10 +324,10 @@ export const ClientCreate: React.FC = () => {
                     重定向 URI (Redirect URIs){" "}
                     <span style={{ color: "#ff4d4f" }}>*</span>
                   </Text>
-                  {fields.map((field) => (
+                  {fields.map(({ key, ...field }) => (
                     <Form.Item
                       required={false}
-                      key={field.key}
+                      key={key}
                       style={{ marginBottom: "8px" }}
                     >
                       <Space className="responsive-uri-row" align="baseline">
@@ -334,6 +344,7 @@ export const ClientCreate: React.FC = () => {
                           noStyle
                         >
                           <Input
+                            aria-label={`登录回调地址 ${field.name + 1}`}
                             placeholder="https://example.com/callback"
                             className="responsive-uri-input"
                           />
@@ -375,10 +386,10 @@ export const ClientCreate: React.FC = () => {
                   >
                     注销后重定向 URI (Post Logout Redirect URIs)
                   </Text>
-                  {fields.map((field) => (
+                  {fields.map(({ key, ...field }) => (
                     <Form.Item
                       required={false}
-                      key={field.key}
+                      key={key}
                       style={{ marginBottom: "8px" }}
                     >
                       <Space className="responsive-uri-row" align="baseline">
@@ -395,6 +406,7 @@ export const ClientCreate: React.FC = () => {
                           noStyle
                         >
                           <Input
+                            aria-label={`退出回调地址 ${field.name + 1}`}
                             placeholder="https://example.com/logged-out"
                             className="responsive-uri-input"
                           />
@@ -432,7 +444,7 @@ export const ClientCreate: React.FC = () => {
               name="scopeWhitelist"
             >
               <Checkbox.Group style={{ width: "100%" }}>
-                <Space direction="vertical">
+                <Space orientation="vertical">
                   {clientScopes.map((scope) => (
                     <Checkbox
                       key={scope.value}
@@ -455,93 +467,49 @@ export const ClientCreate: React.FC = () => {
         {currentStep === 4 && (
           <div>
             <Title level={5} style={{ marginBottom: "16px" }}>
-              请确认以下客户端配置：
+              核对客户端配置
             </Title>
-            <List bordered>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">项目 ID</Text>
-                  <Text>
-                    {activeProject.name} ({activeProject.projectId})
-                  </Text>
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">客户端显示名称</Text>
-                  <Text>{formValues.displayName}</Text>
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">描述</Text>
-                  <Text>{formValues.description || "—"}</Text>
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">客户端类型</Text>
-                  <Text>
-                    {formValues.clientType === "web"
-                      ? "Web (保密客户端)"
-                      : "SPA (公开客户端)"}
-                  </Text>
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">PKCE 安全增强</Text>
-                  <Text>
-                    {formValues.clientType === "spa" ||
+            <Descriptions
+              bordered
+              column={1}
+              layout="vertical"
+              size="small"
+              items={[
+                { label: "项目", children: activeProject.name },
+                { label: "客户端名称", children: formValues.displayName },
+                { label: "描述", children: formValues.description || "—" },
+                {
+                  label: "客户端类型",
+                  children:
+                    formValues.clientType === "web"
+                      ? "Web（机密客户端）"
+                      : "SPA（公开客户端）",
+                },
+                {
+                  label: "PKCE",
+                  children:
+                    formValues.clientType === "spa" ||
                     formValues.requirePkce !== false
                       ? "已开启"
-                      : "已关闭"}
-                  </Text>
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">Redirect URIs</Text>
-                  {(formValues.redirectUris || [])
-                    .filter((u: string) => u)
-                    .map((uri: string) => (
-                      <Text key={uri} code>
-                        {uri}
-                      </Text>
-                    ))}
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">Post Logout Redirect URIs</Text>
-                  {(formValues.postLogoutRedirectUris || []).filter(
-                    (u: string) => u,
-                  ).length === 0 ? (
-                    <Text>—</Text>
-                  ) : (
-                    (formValues.postLogoutRedirectUris || [])
-                      .filter((u: string) => u)
-                      .map((uri: string) => (
-                        <Text key={uri} code>
-                          {uri}
-                        </Text>
-                      ))
-                  )}
-                </Space>
-              </List.Item>
-              <List.Item>
-                <Space direction="vertical" size={2}>
-                  <Text type="secondary">Scopes</Text>
-                  <Space wrap>
-                    {(formValues.scopeWhitelist || []).map((scope: string) => (
-                      <Checkbox checked disabled key={scope}>
-                        {scope}
-                      </Checkbox>
-                    ))}
-                  </Space>
-                </Space>
-              </List.Item>
-            </List>
+                      : "已关闭",
+                },
+                {
+                  label: "登录回调地址",
+                  children: formValues.redirectUris.join("、"),
+                },
+                {
+                  label: "退出回调地址",
+                  children:
+                    formValues.postLogoutRedirectUris
+                      .filter(Boolean)
+                      .join("、") || "—",
+                },
+                {
+                  label: "访问权限",
+                  children: formValues.scopeWhitelist.join("、"),
+                },
+              ]}
+            />
           </div>
         )}
 

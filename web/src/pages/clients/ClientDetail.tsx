@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { useParams, useNavigate, useLocation } from "react-router";
 import {
   Card,
+  theme,
   Tabs,
   Button,
   Form,
@@ -9,7 +10,6 @@ import {
   Checkbox,
   Space,
   Table,
-  Modal,
   Typography,
   Row,
   Col,
@@ -20,7 +20,7 @@ import {
   InputNumber,
   Divider,
   Switch,
-  message,
+  App as AntdApp,
 } from "antd";
 import {
   ArrowLeftOutlined,
@@ -40,7 +40,7 @@ import { RevisionDiff } from "../../components/revision/RevisionDiff";
 import { ConfirmActionModal } from "../../components/confirmations/ConfirmActionModal";
 import { OneTimeSecretModal } from "../../components/secret/OneTimeSecretModal";
 import { useBreakpoint } from "../../hooks/useBreakpoint";
-import type { Client, AuditLog } from "../../api/types";
+import type { Client, ClientRevision, AuditLog } from "../../api/types";
 
 const { Text, Title, Paragraph } = Typography;
 
@@ -52,7 +52,18 @@ const clientScopes = [
   { label: "offline_access", value: "offline_access" },
 ];
 
+type ClientMetadata = Pick<
+  Client,
+  "displayName" | "description" | "requirePkce"
+>;
+type ClientConfig = Pick<
+  ClientRevision,
+  "redirectUris" | "postLogoutRedirectUris" | "scopeWhitelist"
+>;
+
 export const ClientDetail: React.FC = () => {
+  const { message, modal } = AntdApp.useApp();
+  const { token } = theme.useToken();
   const { projectId, clientId } = useParams<{
     projectId: string;
     clientId: string;
@@ -90,8 +101,8 @@ export const ClientDetail: React.FC = () => {
   const { isLoading, refetch } = query;
 
   // Forms
-  const [metaForm] = Form.useForm();
-  const [configForm] = Form.useForm();
+  const [metaForm] = Form.useForm<ClientMetadata>();
+  const [configForm] = Form.useForm<ClientConfig>();
 
   // One time secret modal
   const [oneTimeSecret, setOneTimeSecret] = useState<string | null>(null);
@@ -192,7 +203,7 @@ export const ClientDetail: React.FC = () => {
     !isClientDisabled;
 
   // Metadata update handler
-  const handleSaveMeta = async (values: any) => {
+  const handleSaveMeta = async (values: ClientMetadata) => {
     try {
       await request(
         `/projects/${encodeURIComponent(projectId!)}/clients/${encodeURIComponent(clientId!)}`,
@@ -208,14 +219,14 @@ export const ClientDetail: React.FC = () => {
           }),
         },
       );
-      message.success("基本信息更新成功！");
+      message.success("已更新基本信息");
       void refetch();
     } catch (error: any) {
       message.error(error.message || "更新基本信息失败");
     }
   };
 
-  const handleSaveConfig = async (values: any) => {
+  const handleSaveConfig = async (values: ClientConfig) => {
     try {
       const cleanRedirectUris = (values.redirectUris || []).filter(
         (u: string) => u && u.trim(),
@@ -236,7 +247,7 @@ export const ClientDetail: React.FC = () => {
         },
       );
 
-      message.success("OIDC 配置已生效！");
+      message.success("OIDC 配置已生效");
       setIsEditingConfig(false);
       void refetch();
     } catch (error: any) {
@@ -267,12 +278,12 @@ export const ClientDetail: React.FC = () => {
 
   // Revoke Secret
   const handleRevokeSecret = (secretId: string, secretVersion: number) => {
-    Modal.confirm({
+    modal.confirm({
       title: "确定撤销此 Secret 吗？",
       icon: <ExclamationCircleOutlined />,
       content: "撤销操作立即生效，使用该凭据的连接将即刻断开。此操作不可恢复！",
       okText: "确认撤销",
-      okType: "danger",
+      okButtonProps: { danger: true },
       cancelText: "取消",
       onOk: async () => {
         try {
@@ -339,7 +350,7 @@ export const ClientDetail: React.FC = () => {
     <Card
       title={
         isMobile ? (
-          <Space direction="vertical" size={2} style={{ width: "100%" }}>
+          <Space orientation="vertical" size={2} style={{ width: "100%" }}>
             <Button
               icon={<ArrowLeftOutlined />}
               onClick={() =>
@@ -368,7 +379,7 @@ export const ClientDetail: React.FC = () => {
               }
               aria-label="返回客户端列表"
             />
-            <Space direction="vertical" size={0}>
+            <Space orientation="vertical" size={0}>
               <Title level={4} style={{ margin: 0 }}>
                 {client.displayName}
               </Title>
@@ -391,7 +402,7 @@ export const ClientDetail: React.FC = () => {
       <Tabs
         activeKey={getActiveTab()}
         onChange={handleTabChange}
-        size={isMobile ? "small" : "middle"}
+        size={isMobile ? "small" : "medium"}
         items={[
           {
             key: "overview",
@@ -400,7 +411,7 @@ export const ClientDetail: React.FC = () => {
               <Row gutter={isMobile ? 16 : 24}>
                 <Col xs={24} md={16}>
                   <Space
-                    direction="vertical"
+                    orientation="vertical"
                     style={{ width: "100%" }}
                     size="large"
                   >
@@ -440,7 +451,7 @@ export const ClientDetail: React.FC = () => {
                             type="info"
                             showIcon
                             style={{ marginBottom: 16 }}
-                            message="SPA（公开客户端）必须强制使用 PKCE，不可关闭。"
+                            title="公开客户端必须使用 PKCE。"
                           />
                         )}
                         {canWrite && (
@@ -473,7 +484,7 @@ export const ClientDetail: React.FC = () => {
                           <Tag color="orange">已关闭</Tag>
                         )}
                       </Descriptions.Item>
-                      <Descriptions.Item label="乐观锁版本">
+                      <Descriptions.Item label="配置版本">
                         <Text code>{client.clientVersion}</Text>
                       </Descriptions.Item>
                       <Descriptions.Item label="最后更新">
@@ -487,10 +498,10 @@ export const ClientDetail: React.FC = () => {
           },
           {
             key: "configuration",
-            label: isMobile ? "配置" : "OIDC 配置 & 版本",
+            label: isMobile ? "配置" : "OIDC 配置与版本",
             children: (
               <Space
-                direction="vertical"
+                orientation="vertical"
                 style={{ width: "100%" }}
                 size="large"
               >
@@ -530,13 +541,16 @@ export const ClientDetail: React.FC = () => {
                                   重定向 URI (Redirect URIs){" "}
                                   <span style={{ color: "#ff4d4f" }}>*</span>
                                 </Text>
-                                {fields.map((field) => (
+                                {fields.map(({ key, ...field }) => (
                                   <Form.Item
                                     required={false}
-                                    key={field.key}
+                                    key={key}
                                     style={{ marginBottom: "8px" }}
                                   >
-                                    <Space align="baseline">
+                                    <Space
+                                      className="responsive-uri-row"
+                                      align="baseline"
+                                    >
                                       <Form.Item
                                         {...field}
                                         rules={[
@@ -550,10 +564,9 @@ export const ClientDetail: React.FC = () => {
                                         noStyle
                                       >
                                         <Input
+                                          aria-label={`登录回调地址 ${field.name + 1}`}
                                           placeholder="https://example.com/callback"
-                                          style={{
-                                            width: isMobile ? "100%" : 400,
-                                          }}
+                                          className="responsive-uri-input"
                                         />
                                       </Form.Item>
                                       {fields.length > 1 && (
@@ -592,13 +605,16 @@ export const ClientDetail: React.FC = () => {
                                 >
                                   注销后重定向 URI (Post Logout Redirect URIs)
                                 </Text>
-                                {fields.map((field) => (
+                                {fields.map(({ key, ...field }) => (
                                   <Form.Item
                                     required={false}
-                                    key={field.key}
+                                    key={key}
                                     style={{ marginBottom: "8px" }}
                                   >
-                                    <Space align="baseline">
+                                    <Space
+                                      className="responsive-uri-row"
+                                      align="baseline"
+                                    >
                                       <Form.Item
                                         {...field}
                                         rules={[
@@ -611,10 +627,9 @@ export const ClientDetail: React.FC = () => {
                                         noStyle
                                       >
                                         <Input
+                                          aria-label={`退出回调地址 ${field.name + 1}`}
                                           placeholder="https://example.com/logged-out"
-                                          style={{
-                                            width: isMobile ? "100%" : 400,
-                                          }}
+                                          className="responsive-uri-input"
                                         />
                                       </Form.Item>
                                       <Button
@@ -644,7 +659,7 @@ export const ClientDetail: React.FC = () => {
                             name="scopeWhitelist"
                           >
                             <Checkbox.Group style={{ width: "100%" }}>
-                              <Space direction="vertical">
+                              <Space orientation="vertical">
                                 {clientScopes.map((scope) => (
                                   <Checkbox
                                     key={scope.value}
@@ -690,12 +705,12 @@ export const ClientDetail: React.FC = () => {
             disabled: client.clientType === "spa",
             children: (
               <Space
-                direction="vertical"
+                orientation="vertical"
                 style={{ width: "100%" }}
                 size="large"
               >
                 <Alert
-                  message="安全指示"
+                  title="密钥安全"
                   description="客户端凭据明文只会在初次创建或手动轮换生成时显示一次，关闭展示框后没有任何手段可以恢复或查询明文值。"
                   type="info"
                   showIcon
@@ -773,8 +788,8 @@ export const ClientDetail: React.FC = () => {
                   !isClientDisabled && (
                     <Card title="轮换 Client Secret" type="inner">
                       <Space
-                        direction="vertical"
-                        size="middle"
+                        orientation="vertical"
+                        size="medium"
                         style={{ width: "100%" }}
                       >
                         <div>
@@ -810,16 +825,18 @@ export const ClientDetail: React.FC = () => {
           },
           {
             key: "safety",
-            label: isMobile ? "安全" : "安全操作 (Danger Zone)",
+            label: isMobile ? "安全" : "安全操作",
             children: (
               <Card
                 title="危险操作区"
                 type="inner"
-                headStyle={{ borderBottom: "1px solid #ff4d4f" }}
-                style={{ border: "1px solid #ff4d4f" }}
+                styles={{
+                  header: { borderBottomColor: token.colorErrorBorder },
+                }}
+                style={{ borderColor: token.colorErrorBorder }}
               >
                 <Space
-                  direction="vertical"
+                  orientation="vertical"
                   style={{ width: "100%" }}
                   size="large"
                 >
@@ -885,9 +902,9 @@ export const ClientDetail: React.FC = () => {
             label: isMobile ? "审计" : "审计日志",
             children: (
               <Space
-                direction="vertical"
+                orientation="vertical"
                 style={{ width: "100%" }}
-                size="middle"
+                size="medium"
               >
                 <Table
                   dataSource={audits}

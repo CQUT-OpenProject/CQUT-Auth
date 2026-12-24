@@ -1,3 +1,4 @@
+import { projectRoles } from "../project-roles";
 import React, { useState } from "react";
 import {
   Table,
@@ -20,6 +21,7 @@ import { request } from "../../api/client";
 export const ProjectList: React.FC = () => {
   const { projects, loading, refreshProjects, selectProject } = useProject();
   const [createVisible, setCreateVisible] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [form] = Form.useForm();
   const navigate = useNavigate();
   const { isMobile } = useBreakpoint();
@@ -28,7 +30,12 @@ export const ProjectList: React.FC = () => {
     (project) => project.projectId !== "system",
   );
 
-  const handleCreate = async (values: any) => {
+  const handleCreate = async (values: {
+    name: string;
+    description?: string;
+  }) => {
+    if (creating) return;
+    setCreating(true);
     try {
       await request("/projects", {
         method: "POST",
@@ -37,12 +44,14 @@ export const ProjectList: React.FC = () => {
           description: values.description || "",
         }),
       });
-      message.success("项目创建成功！");
+      message.success("已创建项目");
       setCreateVisible(false);
       form.resetFields();
       await refreshProjects();
     } catch (error: any) {
       message.error(error.message || "创建项目失败");
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -57,7 +66,7 @@ export const ProjectList: React.FC = () => {
       dataIndex: "name",
       key: "name",
       render: (text: string, record: any) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <Typography.Link onClick={() => handleEnter(record.projectId)} strong>
             {text}
           </Typography.Link>
@@ -73,7 +82,8 @@ export const ProjectList: React.FC = () => {
       title: "当前角色",
       dataIndex: "role",
       key: "role",
-      render: (role: string | null) => role ?? "管理员 (全局)",
+      render: (role: keyof typeof projectRoles | null) =>
+        role ? projectRoles[role] : "全局管理员",
     },
     {
       title: "状态",
@@ -97,7 +107,7 @@ export const ProjectList: React.FC = () => {
           ghost
           icon={<LoginOutlined />}
           onClick={() => handleEnter(record.projectId)}
-          size={isMobile ? "small" : "middle"}
+          size={isMobile ? "small" : "medium"}
         >
           {isMobile ? "进入" : "进入项目"}
         </Button>
@@ -132,9 +142,13 @@ export const ProjectList: React.FC = () => {
       />
 
       <Modal
-        title="创建新项目"
+        title="创建项目"
+        okText="创建"
+        confirmLoading={creating}
         open={createVisible}
-        onCancel={() => setCreateVisible(false)}
+        onCancel={() => {
+          if (!creating) setCreateVisible(false);
+        }}
         onOk={() => form.submit()}
         destroyOnHidden
       >

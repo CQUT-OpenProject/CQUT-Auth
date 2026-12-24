@@ -1,3 +1,4 @@
+import { projectRoles } from "../project-roles";
 import React, { useState, useEffect } from "react";
 import {
   Table,
@@ -9,7 +10,7 @@ import {
   Space,
   Modal,
   Typography,
-  message,
+  App as AntdApp,
 } from "antd";
 import {
   PlusOutlined,
@@ -24,7 +25,13 @@ import type { ProjectMember, User } from "../../api/types";
 
 const { Text } = Typography;
 
+const roleOptions = Object.entries(projectRoles).map(([value, label]) => ({
+  value,
+  label,
+}));
+
 export const MemberManager: React.FC = () => {
+  const { message, modal } = AntdApp.useApp();
   const { activeProject, refreshProjects } = useProject();
   const { data: identity } = useGetIdentity<User>();
   const [members, setMembers] = useState<ProjectMember[]>([]);
@@ -71,7 +78,7 @@ export const MemberManager: React.FC = () => {
           }),
         },
       );
-      message.success("成员添加成功！");
+      message.success("已添加成员");
       addForm.resetFields();
       await refreshProjects();
       await fetchMembers();
@@ -92,7 +99,7 @@ export const MemberManager: React.FC = () => {
           }),
         },
       );
-      message.success("角色修改成功！");
+      message.success("已更新角色");
       await refreshProjects();
       await fetchMembers();
     } catch (error: any) {
@@ -101,12 +108,12 @@ export const MemberManager: React.FC = () => {
   };
 
   const handleDelete = (subjectId: string) => {
-    Modal.confirm({
+    modal.confirm({
       title: "确认删除成员吗？",
       icon: <ExclamationCircleOutlined />,
       content: "被删除的成员将失去该项目的所有访问权限。",
-      okText: "删除",
-      okType: "danger",
+      okText: "移除成员",
+      okButtonProps: { danger: true },
       cancelText: "取消",
       onOk: async () => {
         try {
@@ -143,7 +150,7 @@ export const MemberManager: React.FC = () => {
           }),
         },
       );
-      message.success("项目所有权已成功转移！您的角色将变更为 maintainer。");
+      message.success("已转移项目所有权。你的角色已变更为维护者。");
       setTransferVisible(false);
       setSelectedMember(null);
       await refreshProjects();
@@ -168,21 +175,18 @@ export const MemberManager: React.FC = () => {
       title: "角色",
       dataIndex: "role",
       key: "role",
-      render: (role: string, record: ProjectMember) => {
+      render: (role: ProjectMember["role"], record: ProjectMember) => {
         if (!canManageMembers || isArchived) {
-          return role;
+          return projectRoles[role];
         }
         return (
           <Select
             aria-label={`${record.subjectId} 角色`}
-            defaultValue={role}
+            value={role}
             onChange={(val) => handleRoleChange(record.subjectId, val)}
             style={{ width: 130 }}
-          >
-            <Select.Option value="owner">owner</Select.Option>
-            <Select.Option value="maintainer">maintainer</Select.Option>
-            <Select.Option value="viewer">viewer</Select.Option>
-          </Select>
+            options={roleOptions}
+          />
         );
       },
     },
@@ -225,7 +229,7 @@ export const MemberManager: React.FC = () => {
 
   return (
     <Card title="项目成员管理">
-      <Space direction="vertical" style={{ width: "100%" }} size="large">
+      <Space orientation="vertical" style={{ width: "100%" }} size="large">
         {canManageMembers && !isArchived && (
           <Card type="inner" title="添加项目成员">
             <Form
@@ -245,11 +249,7 @@ export const MemberManager: React.FC = () => {
                 />
               </Form.Item>
               <Form.Item label="角色" name="role" initialValue="viewer">
-                <Select style={{ width: 130 }}>
-                  <Select.Option value="owner">owner</Select.Option>
-                  <Select.Option value="maintainer">maintainer</Select.Option>
-                  <Select.Option value="viewer">viewer</Select.Option>
-                </Select>
+                <Select style={{ width: 130 }} options={roleOptions} />
               </Form.Item>
               <Form.Item>
                 <Button
@@ -285,17 +285,16 @@ export const MemberManager: React.FC = () => {
         okText="确认转移"
         okButtonProps={{ danger: true }}
       >
-        <Space direction="vertical" style={{ width: "100%" }} size="middle">
+        <Space orientation="vertical" style={{ width: "100%" }} size="medium">
           <Alert
-            message="警告：此操作不可逆"
+            title="警告：此操作不可逆"
             description={
               <>
                 您确定要将该项目的所有权转移给成员{" "}
                 <Text code strong>
                   {selectedMember?.subjectId}
                 </Text>{" "}
-                吗？转移后，您的角色将立即自动降级为{" "}
-                <Text strong>maintainer</Text>
+                吗？转移后，您的角色将立即自动降级为 <Text strong>维护者</Text>
                 ，并失去成员管理和所有权转移权限。
               </>
             }

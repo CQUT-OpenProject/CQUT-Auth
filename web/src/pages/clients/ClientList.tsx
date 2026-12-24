@@ -76,7 +76,7 @@ export const ClientList: React.FC = () => {
       dataIndex: "displayName",
       key: "displayName",
       render: (text: string, record: Client) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <Typography.Link
             onClick={() =>
               navigate(
@@ -128,7 +128,7 @@ export const ClientList: React.FC = () => {
               `/projects/${encodeURIComponent(activeProject.projectId)}/clients/${encodeURIComponent(record.clientId)}/overview`,
             )
           }
-          size={isMobile ? "small" : "middle"}
+          size={isMobile ? "small" : "medium"}
         >
           {isMobile ? "查看" : "查看详情"}
         </Button>
@@ -165,9 +165,10 @@ export const ClientList: React.FC = () => {
         )
       }
     >
-      <Space direction="vertical" style={{ width: "100%" }} size="middle">
+      <Space orientation="vertical" style={{ width: "100%" }} size="medium">
         <Space wrap style={{ width: "100%" }}>
           <Input
+            aria-label="搜索客户端名称或 ID"
             placeholder={isMobile ? "搜索" : "搜索客户端名称或 ID"}
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
@@ -182,24 +183,24 @@ export const ClientList: React.FC = () => {
             value={clientTypeFilter}
             onChange={setClientTypeFilter}
             style={{ width: isMobile ? "48%" : 130 }}
-          >
-            <Select.Option value="all">所有类型</Select.Option>
-            <Select.Option value="web">
-              Web{!isMobile && " (服务端保密)"}
-            </Select.Option>
-            <Select.Option value="spa">
-              SPA{!isMobile && " (公开客户端)"}
-            </Select.Option>
-          </Select>
+            aria-label="客户端类型"
+            options={[
+              { value: "all", label: "所有类型" },
+              { value: "web", label: isMobile ? "Web" : "Web（机密）" },
+              { value: "spa", label: isMobile ? "SPA" : "SPA（公开）" },
+            ]}
+          />
           <Select
             value={statusFilter}
             onChange={setStatusFilter}
             style={{ width: isMobile ? "48%" : 130 }}
-          >
-            <Select.Option value="all">所有状态</Select.Option>
-            <Select.Option value="active">已启用</Select.Option>
-            <Select.Option value="disabled">已停用</Select.Option>
-          </Select>
+            aria-label="客户端状态"
+            options={[
+              { value: "all", label: "所有状态" },
+              { value: "active", label: "已启用" },
+              { value: "disabled", label: "已停用" },
+            ]}
+          />
         </Space>
 
         {isLoading ? (

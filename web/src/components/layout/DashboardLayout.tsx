@@ -285,7 +285,7 @@ export const DashboardLayout: React.FC = () => {
         >
           <Space
             className="dashboard-header-main"
-            size={isMobile ? "small" : "middle"}
+            size={isMobile ? "small" : "medium"}
           >
             <Button
               type="text"
@@ -321,21 +321,20 @@ export const DashboardLayout: React.FC = () => {
                     : activeProject?.projectId
                 }
                 onChange={handleProjectSelect}
-                style={{ width: isMobile ? 140 : 200 }}
+                style={{ width: 200 }}
+                aria-label="切换项目"
                 placeholder="切换项目"
-              >
-                {visibleProjects.map((p) => (
-                  <Select.Option key={p.projectId} value={p.projectId}>
-                    {p.name}
-                  </Select.Option>
-                ))}
-              </Select>
+                options={visibleProjects.map(({ projectId, name }) => ({
+                  value: projectId,
+                  label: name,
+                }))}
+              />
             )}
           </Space>
 
           <Space
             className="dashboard-header-actions"
-            size={isMobile ? 4 : "middle"}
+            size={isMobile ? 4 : "medium"}
           >
             {identity && !isMobile && (
               <Space size={8}>
@@ -396,7 +395,7 @@ export const DashboardLayout: React.FC = () => {
               flexDirection: "column",
             },
           }}
-          width="min(320px, calc(100vw - 24px))"
+          size="min(320px, calc(100vw - 24px))"
         >
           {menuElement}
           {versionElement}

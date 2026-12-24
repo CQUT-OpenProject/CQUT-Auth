@@ -139,7 +139,7 @@ export const AppRouter: React.FC = () => {
                     <Alert
                       type="error"
                       showIcon
-                      message="需要管理员权限"
+                      title="需要管理员权限"
                       description="仅系统管理员可以查看和修改系统设置。"
                     />
                   </Card>

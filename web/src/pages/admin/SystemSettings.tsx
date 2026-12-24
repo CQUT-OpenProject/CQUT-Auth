@@ -12,8 +12,7 @@ import {
   Spin,
   Switch,
   Typography,
-  Modal,
-  message,
+  App as AntdApp,
 } from "antd";
 import {
   ReloadOutlined,
@@ -109,6 +108,7 @@ const groups = [
 ] as const;
 
 export const SystemSettings: React.FC = () => {
+  const { message, modal } = AntdApp.useApp();
   const [form] = Form.useForm();
   const [view, setView] = useState<RuntimePolicyView>();
   const [error, setError] = useState("");
@@ -195,7 +195,7 @@ export const SystemSettings: React.FC = () => {
   };
 
   const restart = () => {
-    Modal.confirm({
+    modal.confirm({
       title: "确认重启服务？",
       content: "服务会短暂不可用，保存的系统设置将在重启后生效。",
       okText: "重启",
@@ -223,20 +223,20 @@ export const SystemSettings: React.FC = () => {
         </Space>
       }
     >
-      <Space direction="vertical" size="large" style={{ width: "100%" }}>
-        {error && <Alert type="error" showIcon message={error} />}
+      <Space orientation="vertical" size="large" style={{ width: "100%" }}>
+        {error && <Alert type="error" showIcon title={error} />}
         {view?.restartRequired && (
           <Alert
             type="warning"
             showIcon
-            message="配置已保存，重启服务后生效"
+            title="配置已保存，重启服务后生效"
             description={`当前进程版本 ${view.loadedVersion}，数据库版本 ${view.version}`}
           />
         )}
         <Alert
           type="info"
           showIcon
-          message="所有配置保存后，重启生效；密钥只加密存储且不会回显。"
+          title="重启服务后配置生效。密钥会加密保存，保存后无法查看。"
         />
         <Form form={form} layout="vertical" onFinish={save}>
           <Collapse
@@ -397,7 +397,7 @@ export const SystemSettings: React.FC = () => {
                 label: "管理员豁免",
                 forceRender: true,
                 children: (
-                  <Space direction="vertical">
+                  <Space orientation="vertical">
                     <Form.Item
                       name={["policy", "managementProjectQuotaAdminExempt"]}
                       valuePropName="checked"

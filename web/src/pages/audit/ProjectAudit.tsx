@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Table, Button, Card, Typography, Space, message } from "antd";
+import { Table, Button, Card, Typography, Space, App as AntdApp } from "antd";
 import { useProject } from "../../contexts/project-context";
 import { request } from "../../api/client";
 import { auditDetails } from "../../api/audit-details";
@@ -8,6 +8,7 @@ import type { AuditLog } from "../../api/types";
 const { Text } = Typography;
 
 export const ProjectAudit: React.FC = () => {
+  const { message } = AntdApp.useApp();
   const { activeProject } = useProject();
   const [audits, setAudits] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(true);
@@ -58,7 +59,7 @@ export const ProjectAudit: React.FC = () => {
 
   return (
     <Card title="项目审计日志">
-      <Space direction="vertical" style={{ width: "100%" }} size="middle">
+      <Space orientation="vertical" style={{ width: "100%" }} size="medium">
         <Table
           dataSource={audits}
           rowKey="id"

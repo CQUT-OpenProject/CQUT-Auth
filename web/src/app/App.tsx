@@ -3,7 +3,7 @@ import { Refine } from "@refinedev/core";
 import { dataProvider } from "./providers/data-provider";
 import { authProvider } from "./providers/auth-provider";
 import { accessControlProvider } from "./providers/access-control-provider";
-import { notificationProvider } from "./providers/notification-provider";
+import { useNotificationProvider } from "./providers/notification-provider";
 import { resources } from "./resources";
 import { AppRouter } from "./router";
 import { BrowserRouter } from "react-router";
@@ -25,7 +25,7 @@ const AppContent: React.FC = () => {
           dataProvider={dataProvider}
           authProvider={authProvider}
           accessControlProvider={accessControlProvider}
-          notificationProvider={notificationProvider}
+          notificationProvider={useNotificationProvider}
           resources={resources}
           options={{
             syncWithLocation: true,

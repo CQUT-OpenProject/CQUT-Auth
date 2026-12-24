@@ -12,6 +12,15 @@ body {
   overflow-x: hidden;
 }
 
+:where(a, button, [role="button"], [role="menuitem"]):focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 3px;
+}
+
+.dashboard-page-scroll :focus {
+  scroll-margin-block: 16px;
+}
+
 button,
 a,
 input,
@@ -257,7 +266,7 @@ select,
     padding-bottom: max(12px, env(safe-area-inset-bottom));
   }
 
-  .ant-modal .ant-modal-content {
+  .ant-modal .ant-modal-container {
     padding: 20px 16px;
   }
 

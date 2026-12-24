@@ -1,3 +1,4 @@
+import { projectRoles } from "../project-roles";
 import React, { useState, useEffect } from "react";
 import {
   Card,
@@ -8,7 +9,7 @@ import {
   Input,
   Space,
   Typography,
-  message,
+  App as AntdApp,
 } from "antd";
 import {
   EditOutlined,
@@ -23,6 +24,7 @@ import { useBreakpoint } from "../../hooks/useBreakpoint";
 const { Text } = Typography;
 
 export const ProjectOverview: React.FC = () => {
+  const { message, modal } = AntdApp.useApp();
   const { activeProject, refreshProjects } = useProject();
   const [editVisible, setEditVisible] = useState(false);
   const [form] = Form.useForm();
@@ -54,7 +56,7 @@ export const ProjectOverview: React.FC = () => {
           }),
         },
       );
-      message.success("项目修改成功！");
+      message.success("已更新项目");
       setEditVisible(false);
       await refreshProjects();
     } catch (error: any) {
@@ -63,12 +65,12 @@ export const ProjectOverview: React.FC = () => {
   };
 
   const handleArchive = () => {
-    Modal.confirm({
+    modal.confirm({
       title: "确认归档此项目吗？",
       icon: <ExclamationCircleOutlined />,
       content: "归档后项目不可恢复，项目内客户端将进入只读状态，确定继续？",
       okText: "确认归档",
-      okType: "danger",
+      okButtonProps: { danger: true },
       cancelText: "取消",
       onOk: async () => {
         try {
@@ -100,14 +102,14 @@ export const ProjectOverview: React.FC = () => {
     <Card
       title="项目概览"
       extra={
-        <Space size={isMobile ? "small" : "middle"}>
+        <Space size={isMobile ? "small" : "medium"}>
           {canManage && !isArchived && (
             <>
               <Button
                 type="primary"
                 icon={<EditOutlined />}
                 onClick={() => setEditVisible(true)}
-                size={isMobile ? "small" : "middle"}
+                size={isMobile ? "small" : "medium"}
               >
                 {isMobile ? "编辑" : "编辑项目"}
               </Button>
@@ -116,7 +118,7 @@ export const ProjectOverview: React.FC = () => {
                 danger
                 icon={<DeleteOutlined />}
                 onClick={handleArchive}
-                size={isMobile ? "small" : "middle"}
+                size={isMobile ? "small" : "medium"}
               >
                 {isMobile ? "归档" : "归档项目"}
               </Button>
@@ -128,8 +130,8 @@ export const ProjectOverview: React.FC = () => {
       <Descriptions
         bordered
         column={1}
-        size={isMobile ? "small" : "default"}
-        labelStyle={{ width: isMobile ? "100px" : "150px" }}
+        size={isMobile ? "small" : "large"}
+        styles={{ label: { width: isMobile ? "100px" : "150px" } }}
       >
         <Descriptions.Item label="项目名称">
           {activeProject.name}
@@ -141,12 +143,12 @@ export const ProjectOverview: React.FC = () => {
           {activeProject.description || <Text type="secondary">暂无描述</Text>}
         </Descriptions.Item>
         <Descriptions.Item label="当前角色">
-          {activeProject.role ?? "管理员"}
+          {activeProject.role ? projectRoles[activeProject.role] : "管理员"}
         </Descriptions.Item>
         <Descriptions.Item label="状态">
           <ProjectStatusTag status={activeProject.status} />
         </Descriptions.Item>
-        <Descriptions.Item label={isMobile ? "版本" : "项目版本 (乐观锁)"}>
+        <Descriptions.Item label={isMobile ? "版本" : "项目版本"}>
           <Text code>{activeProject.version}</Text>
         </Descriptions.Item>
       </Descriptions>
