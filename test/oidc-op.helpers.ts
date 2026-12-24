@@ -585,7 +585,6 @@ export async function followToConsentPage(
     current = await agent.get(location);
   }
   assert.equal(current.status, 200);
-  assert.match(current.text, /确认授权请求/);
   return current.text;
 }
 

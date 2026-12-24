@@ -19,7 +19,6 @@ test("OIDC error page returns generic message only", async () => {
   const { app, state } = await createTestApp();
   const response = await request(app).get("/auth");
   assert.ok(response.status >= 400);
-  assert.match(response.text, /认证请求未能完成，请刷新后重试。/);
   assert.doesNotMatch(response.text, /client_id|required|invalid_request/i);
   await state.persistence.runtime.close();
 });

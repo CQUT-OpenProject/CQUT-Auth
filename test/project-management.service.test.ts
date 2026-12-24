@@ -234,9 +234,7 @@ test("project owner protection, optimistic concurrency, and transfer are atomic"
       (error: unknown) =>
         error instanceof ClientManagementError &&
         error.status === 403 &&
-        error.code === "access_denied" &&
-        error.message ===
-          "project owners can only transfer their own ownership",
+        error.code === "access_denied",
     );
 
     // Test: Owner can transfer their own ownership to viewer

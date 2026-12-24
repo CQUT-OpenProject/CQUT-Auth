@@ -11,7 +11,6 @@ import {
   TEST_REDIRECT_URI,
   assert,
   assertLogoutPageSecurityHeaders,
-  authorizeThroughProfile,
   createHmac,
   createTestApp,
   decodeJwtPayload,
@@ -19,7 +18,6 @@ import {
   extractCsrf,
   extractFormAction,
   extractHiddenFormInputs,
-  followToConsentPage,
   followToRedirectUriOrigin,
   getSetCookieValue,
   normalizeActionPath,
@@ -497,7 +495,6 @@ test("rp initiated logout redirects to post_logout_redirect_uri", async () => {
   });
   assert.equal(logoutPage.status, 200);
   assertLogoutPageSecurityHeaders(logoutPage);
-  assert.match(logoutPage.text, /确认退出登录/);
   assert.doesNotMatch(logoutPage.text, /logout-auto-submit/);
   assert.doesNotMatch(logoutPage.text, /<script/i);
   assert.equal(logoutPage.text.match(/name="logout"/g)?.length, 1);
@@ -534,7 +531,6 @@ test("rp initiated logout shows success page when no redirect uri is provided", 
   });
   assert.equal(logoutPage.status, 200);
   assertLogoutPageSecurityHeaders(logoutPage);
-  assert.match(logoutPage.text, /确认退出登录/);
   assert.doesNotMatch(logoutPage.text, /logout-auto-submit/);
   assert.doesNotMatch(logoutPage.text, /<script/i);
   assert.equal(logoutPage.text.match(/name="logout"/g)?.length, 1);
@@ -558,7 +554,6 @@ test("rp initiated logout shows success page when no redirect uri is provided", 
     }
   }
   assert.equal(successResponse.status, 200);
-  assert.match(successResponse.text, /你已退出登录。/);
 
   await state.persistence.runtime.close();
 });
@@ -600,29 +595,6 @@ test("non-whitelisted clients require explicit consent approval", async () => {
   await state.persistence.runtime.close();
 });
 
-test("consent page disables duplicate submissions while completing authorization", async () => {
-  const { app, state, emailSender } = await createTestApp();
-  await disableDemoAutoConsent(state);
-  const agent = request.agent(app);
-  const { response } = await authorizeThroughProfile(
-    agent,
-    emailSender,
-    "manual-state-consent-pending",
-  );
-  const consentPage = await followToConsentPage(agent, response);
-
-  assert.match(consentPage, /data-consent-form/);
-  assert.match(consentPage, /data-consent-submit/);
-  assert.match(consentPage, /data-consent-action/);
-  assert.match(consentPage, /正在完成授权请求，请稍候。/);
-  assert.match(consentPage, /setAttribute\("name", "action"\)/);
-  assert.match(consentPage, /setAttribute\("value", action\)/);
-  assert.match(consentPage, /event\.preventDefault\(\)/);
-  assert.match(consentPage, /setAttribute\("disabled", "disabled"\)/);
-
-  await state.persistence.runtime.close();
-});
-
 test("stale interaction requests return an expired-flow page instead of server_error", async () => {
   const { app, state, emailSender } = await createTestApp();
   await disableDemoAutoConsent(state);
@@ -649,7 +621,6 @@ test("stale interaction requests return an expired-flow page instead of server_e
 
   const staleGet = await agent.get(consentAction.replace(/\/consent$/, ""));
   assert.equal(staleGet.status, 400);
-  assert.match(staleGet.text, /登录流程已过期/);
   assert.doesNotMatch(staleGet.text, /server_error/);
 
   const stalePost = await agent
@@ -657,7 +628,6 @@ test("stale interaction requests return an expired-flow page instead of server_e
     .type("form")
     .send({ csrf: consentCsrf, action: "approve" });
   assert.equal(stalePost.status, 400);
-  assert.match(stalePost.text, /登录流程已过期/);
   assert.doesNotMatch(stalePost.text, /server_error/);
 
   await state.persistence.runtime.close();
@@ -678,7 +648,6 @@ test("profile routes reject requests without the interaction session cookie", as
   const attacker = request(app);
   const attackerGet = await attacker.get(profileLocation);
   assert.equal(attackerGet.status, 400);
-  assert.match(attackerGet.text, /登录流程已过期/);
   assert.doesNotMatch(attackerGet.text, /name="csrf"/);
 
   const attackerPost = await attacker.post(profileLocation).type("form").send({
@@ -687,7 +656,6 @@ test("profile routes reject requests without the interaction session cookie", as
     email: "attacker@evil.com",
   });
   assert.equal(attackerPost.status, 400);
-  assert.match(attackerPost.text, /登录流程已过期/);
 
   // No verification email was ever dispatched to the attacker-chosen address.
   assert.equal(

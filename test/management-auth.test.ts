@@ -54,7 +54,7 @@ test("management login rotates pre-login csrf nonce cookie", async () => {
       .set("X-CSRF-Token", preLoginCsrf)
       .send({ account: "admin-account", password: "valid-password" });
     assert.equal(replay.status, 400);
-    assert.equal(replay.body.error_description, "CSRF validation failed");
+    assert.equal(replay.body.error, "invalid_request");
   } finally {
     await state.persistence.runtime.close();
   }

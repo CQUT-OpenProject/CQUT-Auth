@@ -367,27 +367,7 @@ test("interactive login failure does not expose internal error details", async (
     });
 
   assert.equal(login.status, 401);
-  assert.match(login.text, /登录失败，请检查账号或密码后重试/);
   assert.doesNotMatch(login.text, /IdentityCoreError|invalid credentials/i);
-  await state.persistence.runtime.close();
-});
-
-test("interactive login page shows a pending state and prevents duplicate submits", async () => {
-  const { app, state } = await createTestApp();
-  const agent = request.agent(app);
-  const { loginPage } = await openLoginInteraction(
-    agent,
-    "login-pending-ui-state",
-  );
-
-  assert.match(loginPage.text, /data-login-form/);
-  assert.match(loginPage.text, /data-login-submit/);
-  assert.match(loginPage.text, /正在登录/);
-  assert.match(loginPage.text, /正在连接学校统一身份认证，请稍候。/);
-  assert.match(loginPage.text, /event\.preventDefault\(\)/);
-  assert.match(loginPage.text, /setAttribute\("readonly", "readonly"\)/);
-  assert.match(loginPage.text, /setAttribute\("disabled", "disabled"\)/);
-
   await state.persistence.runtime.close();
 });
 

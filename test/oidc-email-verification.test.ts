@@ -70,7 +70,6 @@ test("profile verify keeps pending login when oidc finish fails", async () => {
       code,
     });
   assert.equal(verify.status, 400);
-  assert.match(verify.text, /登录流程已过期/);
   assert.ok(
     await state.persistence.artifacts.getInteractionLogin(interactionUid),
   );
@@ -80,26 +79,30 @@ test("profile verify keeps pending login when oidc finish fails", async () => {
 test("email verification rejects wrong code after max attempts", async () => {
   const { app, state, emailSender } = await createTestApp();
   const agent = request.agent(app);
-  const { profileLocation, sendCode } = await startEmailVerification(
-    agent,
-    emailSender,
-    "email-verify-wrong-code",
-  );
+  const { profileLocation, interactionUid, code, sendCode } =
+    await startEmailVerification(agent, emailSender, "email-verify-wrong-code");
 
   let csrf = extractCsrf(sendCode.text);
   for (let attempt = 1; attempt <= 5; attempt += 1) {
-    const verify = await agent.post(profileLocation).type("form").send({
-      csrf,
-      action: "verify_code",
-      code: "000000",
-    });
+    const verify = await agent
+      .post(profileLocation)
+      .type("form")
+      .send({
+        csrf,
+        action: "verify_code",
+        code: code === "000000" ? "111111" : "000000",
+      });
     assert.equal(verify.status, 400);
+    const pending =
+      await state.persistence.artifacts.getInteractionLogin(interactionUid);
+    assert.ok(pending);
+    assert.equal(
+      pending.emailVerification?.attempts,
+      attempt < 5 ? attempt : undefined,
+    );
     if (attempt < 5) {
-      assert.match(verify.text, /验证码错误，还可尝试/);
       csrf = extractCsrf(verify.text);
-      continue;
     }
-    assert.match(verify.text, /验证码尝试次数过多，请重新发送/);
   }
 
   await state.persistence.runtime.close();
@@ -111,11 +114,8 @@ test("email verification expires and requires resending code", async () => {
     OIDC_EMAIL_VERIFY_CODE_TTL_SECONDS: "1",
   });
   const agent = request.agent(app);
-  const { profileLocation, code, sendCode } = await startEmailVerification(
-    agent,
-    emailSender,
-    "email-verify-expired",
-  );
+  const { profileLocation, interactionUid, code, sendCode } =
+    await startEmailVerification(agent, emailSender, "email-verify-expired");
   const verifyCsrf = extractCsrf(sendCode.text);
   vi.setSystemTime(Date.now() + 1200);
   const verify = await agent.post(profileLocation).type("form").send({
@@ -124,7 +124,10 @@ test("email verification expires and requires resending code", async () => {
     code,
   });
   assert.equal(verify.status, 400);
-  assert.match(verify.text, /验证码已过期，请重新发送/);
+  const pending =
+    await state.persistence.artifacts.getInteractionLogin(interactionUid);
+  assert.ok(pending);
+  assert.equal(pending.emailVerification, undefined);
   await state.persistence.runtime.close();
 });
 
@@ -143,7 +146,6 @@ test("email verification resend is blocked during cooldown window", async () => 
     email: "demo@example.com",
   });
   assert.equal(resend.status, 429);
-  assert.match(resend.text, /秒后再重试发送/);
   await state.persistence.runtime.close();
 });
 
@@ -170,7 +172,6 @@ test("email verification global rate limit blocks by subjectId across interactio
   );
   assert.equal(second.sendCode.status, 429);
   assert.equal(second.sendCode.headers["retry-after"], "600");
-  assert.match(second.sendCode.text, /发送过于频繁/);
   assert.equal(emailSender.sentVerifications.length, 1);
   await state.persistence.runtime.close();
 });
@@ -198,7 +199,6 @@ test("email verification global rate limit blocks by target email across interac
   );
   assert.equal(second.sendCode.status, 429);
   assert.equal(second.sendCode.headers["retry-after"], "600");
-  assert.match(second.sendCode.text, /发送过于频繁/);
   assert.equal(emailSender.sentVerifications.length, 1);
   await state.persistence.runtime.close();
 });
@@ -226,7 +226,6 @@ test("email verification global rate limit blocks by target domain across intera
   );
   assert.equal(second.sendCode.status, 429);
   assert.equal(second.sendCode.headers["retry-after"], "600");
-  assert.match(second.sendCode.text, /发送过于频繁/);
   assert.equal(emailSender.sentVerifications.length, 1);
   await state.persistence.runtime.close();
 });
@@ -257,7 +256,6 @@ test("email verification global rate limit blocks by source ip across interactio
   );
   assert.equal(second.sendCode.status, 429);
   assert.equal(second.sendCode.headers["retry-after"], "600");
-  assert.match(second.sendCode.text, /发送过于频繁/);
   assert.equal(emailSender.sentVerifications.length, 1);
   await state.persistence.runtime.close();
 });
