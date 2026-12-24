@@ -17,7 +17,7 @@ import type { PendingInteractionLogin } from "../persistence/contracts.js";
 import type { PersistenceModules } from "../persistence/persistence.js";
 import type { OidcInteractionPort, OidcRuntime } from "../oidc/provider.js";
 import { resolveTrustedExpressRequestIp } from "../request-ip.js";
-import { renderBrandedPage } from "../pages/branded-page.js";
+import { renderBrandedPage as renderPage } from "../pages/branded-page.js";
 import {
   base64Url,
   escapeHtml,
@@ -168,316 +168,6 @@ function getScriptNonce(response: Response) {
   return typeof nonce === "string" ? nonce : "";
 }
 
-function renderInteractionPageStyles(): string {
-  return `
-        :root {
-          color-scheme: light dark;
-          --ink: #0b1f33;
-          --ink-soft: #526577;
-          --paper: #f7fafc;
-          --card: #ffffff;
-          --line: #d7e2ea;
-          --line-strong: #92a8b8;
-          --brand-2: #055088;
-          --accent: #6adfa3;
-          --danger: #a43e2e;
-          --danger-bg: #faeee9;
-          --ok: #1e7a53;
-          --ok-bg: #eaf5ec;
-          --info: #0b4a72;
-          --info-bg: #ecf3f2;
-          --sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-        }
-        * { box-sizing: border-box; }
-        html { min-width: 320px; }
-        body {
-          font-family: var(--sans);
-          margin: 0;
-          padding: 0;
-          min-height: 100vh;
-          min-height: 100dvh;
-          display: flex;
-          flex-direction: column;
-          align-items: stretch;
-          justify-content: flex-start;
-          color: var(--ink);
-          background: var(--paper);
-          overflow-x: hidden;
-        }
-        .page-header {
-          padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) 24px max(24px, env(safe-area-inset-left));
-        }
-        .brand-logo {
-          display: block;
-          width: min(256px, 100%);
-          height: auto;
-        }
-        .brand-logo-dark { display: none; }
-        .page-shell {
-          flex: 1;
-          display: grid;
-          place-items: center;
-          padding: 32px max(16px, env(safe-area-inset-right)) max(64px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-        }
-        .container {
-          width: 100%;
-          max-width: 400px;
-          padding: 32px;
-          background: var(--card);
-          border: 1px solid var(--line);
-          border-radius: 12px;
-        }
-        h1 {
-          margin: 0 0 8px;
-          font-family: var(--sans);
-          font-size: 1.75rem;
-          font-weight: 800;
-          line-height: 1.25;
-          letter-spacing: 0;
-          text-align: left;
-          color: var(--ink);
-        }
-        .hint {
-          margin: 0 0 24px;
-          color: var(--ink-soft);
-          font-size: 0.9375rem;
-          line-height: 1.65;
-          text-align: left;
-        }
-        .independence-note {
-          margin: 24px 0 0;
-          padding-top: 16px;
-          border-top: 1px solid var(--line);
-          color: var(--ink-soft);
-          font-size: 0.8125rem;
-          line-height: 1.65;
-        }
-        form {
-          display: grid;
-          gap: 16px;
-        }
-        form + form { margin-top: 16px; }
-        .field { display: grid; gap: 8px; }
-        .password-control { position: relative; }
-        label {
-          color: var(--ink);
-          font-size: 0.875rem;
-          font-weight: 600;
-        }
-        input {
-          width: 100%;
-          min-height: 44px;
-          padding: 8px 12px;
-          font-size: 1rem;
-          font-family: var(--sans);
-          color: var(--ink);
-          background: var(--card);
-          border: 1px solid var(--line-strong);
-          border-radius: 8px;
-          outline: none;
-          transition: border-color 150ms ease;
-          touch-action: manipulation;
-        }
-        .password-control input { padding-right: 44px; }
-        input::placeholder { color: #8aa2b6; }
-        input[readonly] {
-          background-color: var(--paper);
-          color: var(--ink-soft);
-          cursor: not-allowed;
-        }
-        button {
-          min-height: 44px;
-          padding: 8px 16px;
-          font-size: 0.98rem;
-          font-weight: 600;
-          font-family: var(--sans);
-          background: #055088;
-          border: 1px solid #055088;
-          color: #ffffff;
-          border-radius: 8px;
-          cursor: pointer;
-          letter-spacing: 0;
-          transition: background-color 150ms ease, border-color 150ms ease, transform 100ms ease;
-          touch-action: manipulation;
-        }
-        input:focus, input:focus-visible, button:focus-visible {
-          background: var(--card);
-          outline: 3px solid var(--accent);
-          outline-offset: 2px;
-          box-shadow: none;
-        }
-        button:hover {
-          background: #073f6a;
-          border-color: #073f6a;
-          box-shadow: none;
-        }
-        button:active { transform: translateY(1px); }
-        button[disabled] {
-          cursor: wait;
-          opacity: 0.6;
-          pointer-events: none;
-        }
-        .secondary {
-          background-color: transparent;
-          border: 1px solid var(--line-strong);
-          color: var(--ink-soft);
-        }
-        .secondary:hover {
-          background-color: rgba(11, 31, 51, 0.05);
-          border-color: var(--ink-soft);
-          box-shadow: none;
-        }
-        .error, .success, .pending {
-          padding: 12px;
-          border-radius: 6px;
-          font-size: 0.88rem;
-          line-height: 1.65;
-          margin: 0 0 1rem;
-        }
-        form .error, form .success, form .pending { margin-bottom: 0; }
-        .error {
-          color: var(--danger);
-          background-color: var(--danger-bg);
-          border: 1px solid currentColor;
-          border-left-width: 3px;
-        }
-        .success {
-          color: var(--ok);
-          background-color: var(--ok-bg);
-          border: 1px solid currentColor;
-          border-left-width: 3px;
-        }
-        .pending {
-          display: none;
-          color: var(--info);
-          background-color: var(--info-bg);
-          border: 1px solid currentColor;
-          border-left-width: 3px;
-        }
-        .pending strong {
-          display: block;
-          margin-bottom: 0.2rem;
-          font-weight: 600;
-        }
-        .login-form[data-submitting="true"] .pending { display: block; }
-        .button-loading { display: none; }
-        .login-form[data-submitting="true"] .button-label { display: none; }
-        .login-form[data-submitting="true"] .button-loading { display: inline; }
-        p { line-height: 1.6; }
-        ul {
-          padding-left: 1.25rem;
-          margin: 0 0 1rem;
-          color: var(--ink-soft);
-          line-height: 1.6;
-        }
-        li { margin-bottom: 0.4rem; }
-        @media (max-width: 480px) {
-          .page-header {
-            padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 16px max(16px, env(safe-area-inset-left));
-          }
-          .brand-logo { width: min(224px, 100%); }
-          .page-shell {
-            padding: 24px max(16px, env(safe-area-inset-right)) max(48px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-            align-items: start;
-          }
-          .container { padding: 24px; }
-        }
-        @media (max-width: 767px) and (orientation: landscape) {
-          .page-header { padding-block: 12px; }
-          .brand-logo { width: min(192px, 100%); }
-          .page-shell { padding-block: 16px max(24px, env(safe-area-inset-bottom)); }
-        }
-        @media (prefers-color-scheme: dark) {
-          :root:not([data-theme="light"]) {
-            --ink: #f7fafc;
-            --ink-soft: #b7c6d1;
-            --paper: #0b1f33;
-            --card: #12283d;
-            --line: #355069;
-            --line-strong: #72899b;
-            --brand-2: #9fc1f9;
-            --danger: #ffb4a6;
-            --danger-bg: #3d2325;
-            --ok: #8ee2b7;
-            --ok-bg: #17392c;
-            --info: #9fc1f9;
-            --info-bg: #17334c;
-          }
-          :root:not([data-theme="light"]) .brand-logo-light { display: none; }
-          :root:not([data-theme="light"]) .brand-logo-dark { display: block; }
-          :root:not([data-theme="light"]) button {
-            background: #9fc1f9;
-            border-color: #9fc1f9;
-            color: #0b1f33;
-          }
-          :root:not([data-theme="light"]) button:hover {
-            background: #b7d1fb;
-            border-color: #b7d1fb;
-          }
-        }
-        :root[data-theme="dark"] {
-          --ink: #f7fafc;
-          --ink-soft: #b7c6d1;
-          --paper: #0b1f33;
-          --card: #12283d;
-          --line: #355069;
-          --line-strong: #72899b;
-          --brand-2: #9fc1f9;
-          --danger: #ffb4a6;
-          --danger-bg: #3d2325;
-          --ok: #8ee2b7;
-          --ok-bg: #17392c;
-          --info: #9fc1f9;
-          --info-bg: #17334c;
-        }
-        :root[data-theme="dark"] .brand-logo-light { display: none; }
-        :root[data-theme="dark"] .brand-logo-dark { display: block; }
-        :root[data-theme="dark"] button {
-          background: #9fc1f9;
-          border-color: #9fc1f9;
-          color: #0b1f33;
-        }
-        :root[data-theme="dark"] button:hover {
-          background: #b7d1fb;
-          border-color: #b7d1fb;
-        }
-        :root .password-control > button.password-toggle {
-          position: absolute;
-          top: 0;
-          right: 0;
-          min-height: 44px;
-          width: 44px;
-          padding: 12px;
-          background: transparent;
-          border: 0;
-          border-radius: 0;
-          color: var(--brand-2);
-          box-shadow: none;
-        }
-        :root .password-control > button.password-toggle:hover {
-          background: transparent;
-          color: var(--brand-2);
-          box-shadow: none;
-        }
-        .password-toggle svg {
-          display: block;
-          width: 18px;
-          height: 18px;
-          fill: currentColor;
-        }
-        .password-toggle svg.password-icon-visible { display: none; }
-        .password-toggle[aria-pressed="true"] .password-icon-hidden { display: none; }
-        .password-toggle[aria-pressed="true"] .password-icon-visible { display: block; }
-        .independence-disclaimer {
-          display: block;
-          margin-top: 4px;
-        }`;
-}
-
-function renderPage(title: string, body: string) {
-  return renderBrandedPage(title, body, renderInteractionPageStyles());
-}
-
 function loginView(
   response: Response,
   uid: string,
@@ -486,16 +176,16 @@ function loginView(
 ) {
   const scriptNonce = getScriptNonce(response);
   return renderPage(
-    "CQUT-Auth",
+    "登录",
     `
     <h1>登录</h1>
     <p class="hint">使用知行理工账号登录。密码仅用于本次认证，不会被保存。</p>
-    ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
+    ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
     <form class="login-form" method="post" action="/interaction/${encodeURIComponent(uid)}/login" data-login-form>
       <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
       <div class="field">
         <label for="login-account">账号</label>
-        <input id="login-account" type="text" name="account" placeholder="学号/工号" autocomplete="username" required>
+        <input id="login-account" type="text" name="account" placeholder="学号或工号" autocomplete="username" required>
       </div>
       <div class="field">
         <label for="login-password">密码</label>
@@ -506,8 +196,9 @@ function loginView(
               <path d="M942.2 486.2Q889.47 375.11 816.7 305l-50.88 50.88C807.31 395.53 843.45 447.4 874.7 512 791.5 684.2 673.4 766 512 766q-72.67 0-133.87-22.38L323 798.75Q408 838 512 838q288.3 0 430.2-300.3a60.29 60.29 0 000-51.5zm-63.57-320.64L836 122.88a8 8 0 00-11.32 0L715.31 232.2Q624.86 186 512 186q-288.3 0-430.2 300.3a60.3 60.3 0 000 51.5q56.69 119.4 136.5 191.41L112.48 835a8 8 0 000 11.31L155.17 889a8 8 0 0011.31 0l712.15-712.12a8 8 0 000-11.32zM149.3 512C232.6 339.8 350.7 258 512 258c54.54 0 104.13 9.36 149.12 28.39l-70.3 70.3a176 176 0 00-238.13 238.13l-83.42 83.42C223.1 637.49 183.3 582.28 149.3 512zm246.7 0a112.11 112.11 0 01146.2-106.69L401.31 546.2A112 112 0 01396 512z"/>
               <path d="M508 624c-3.46 0-6.87-.16-10.25-.47l-52.82 52.82a176.09 176.09 0 00227.42-227.42l-52.82 52.82c.31 3.38.47 6.79.47 10.25a111.94 111.94 0 01-112 112z"/>
             </svg>
-            <svg class="password-icon-visible" viewBox="64 64 896 896" aria-hidden="true" focusable="false">
-              <path d="M942.2 486.2C847.4 286.5 704.1 186 512 186c-192.2 0-335.4 100.5-430.2 300.3a60.3 60.3 0 000 51.5C176.6 737.5 319.9 838 512 838c192.2 0 335.4-100.5 430.2-300.3 7.7-16.2 7.7-35 0-51.5zM512 766c-161.3 0-279.4-81.8-362.7-254C232.6 339.8 350.7 258 512 258c161.3 0 279.4 81.8 362.7 254C791.5 684.2 673.4 766 512 766zm-4-430c-97.2 0-176 78.8-176 176s78.8 176 176 176 176-78.8 176-176-78.8-176-176zm0 288c-61.9 0-112-50.1-112-112s50.1-112 112-112 112 50.1 112 112-50.1 112-112 112z"/>
+            <svg class="password-icon-visible" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+              <path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/>
+              <circle cx="12" cy="12" r="3"/>
             </svg>
           </button>
         </div>
@@ -517,11 +208,11 @@ function loginView(
         正在连接学校统一身份认证，请稍候。
       </p>
       <button type="submit" data-login-submit>
-        <span class="button-label">登录账号</span>
-        <span class="button-loading">登录中...</span>
+        <span class="button-label">登录</span>
+        <span class="button-loading">正在登录…</span>
       </button>
     </form>
-    <p class="independence-note">本服务由 CQUT-OpenProject 提供<span class="independence-disclaimer">* 「CQUT-OpenProject」是由学生及贡献者维护的开源社区，亦不代表学校官方或任何机构</span></p>
+    <p class="independence-note">本服务由 CQUT-OpenProject 提供<span class="independence-disclaimer">本项目由学生和开源社区维护，不代表学校或其他机构。</span></p>
     <script nonce="${escapeHtml(scriptNonce)}">
       (() => {
         const form = document.querySelector("[data-login-form]");
@@ -569,7 +260,7 @@ function interactionExpiredView() {
     "登录流程已过期",
     `
     <h1>登录流程已过期</h1>
-    <p class="error">当前登录授权流程已完成或已过期，请返回业务系统重新发起登录。</p>
+    <p class="error" role="alert">当前登录授权流程已完成或已过期，请返回业务系统重新发起登录。</p>
   `,
   );
 }
@@ -590,14 +281,17 @@ function profileEmailView(
   return renderPage(
     "补充邮箱",
     `
-    <h1>补充资料</h1>
+    <h1>补充邮箱</h1>
     <p class="hint">${escapeHtml(hint)}</p>
-    ${options.notice ? `<p class="success">${escapeHtml(options.notice)}</p>` : ""}
-    ${options.error ? `<p class="error">${escapeHtml(options.error)}</p>` : ""}
+    ${options.notice ? `<p class="success" role="status">${escapeHtml(options.notice)}</p>` : ""}
+    ${options.error ? `<p class="error" role="alert">${escapeHtml(options.error)}</p>` : ""}
     <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
       <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
       ${options.verificationEnabled ? '<input type="hidden" name="action" value="send_code">' : ""}
-      <input type="email" name="email" placeholder="邮箱地址" value="${escapeHtml(options.email ?? "")}" autocomplete="email" required>
+      <div class="field">
+        <label for="profile-email">邮箱地址</label>
+        <input id="profile-email" type="email" name="email" value="${escapeHtml(options.email ?? "")}" autocomplete="email" required>
+      </div>
       <button type="submit">${options.verificationEnabled ? "发送验证码" : "继续"}</button>
     </form>
   `,
@@ -605,6 +299,7 @@ function profileEmailView(
 }
 
 function profileVerifyCodeView(
+  response: Response,
   uid: string,
   csrf: string,
   options: {
@@ -621,25 +316,50 @@ function profileVerifyCodeView(
     `
     <h1>验证邮箱</h1>
     <p class="hint">验证码已发送到 <strong>${escapeHtml(options.email)}</strong>，请输入 6 位数字验证码。</p>
-    ${options.notice ? `<p class="success">${escapeHtml(options.notice)}</p>` : ""}
-    ${options.error ? `<p class="error">${escapeHtml(options.error)}</p>` : ""}
+    ${options.notice ? `<p class="success" role="status">${escapeHtml(options.notice)}</p>` : ""}
+    ${options.error ? `<p class="error" role="alert">${escapeHtml(options.error)}</p>` : ""}
     ${
       disableResend
-        ? `<p class="hint">可在 ${resendCooldownSeconds} 秒后重新发送验证码。</p>`
+        ? `<p class="hint" id="resend-status" role="status">${resendCooldownSeconds} 秒后可重新发送验证码。</p>`
         : '<p class="hint">未收到验证码？可重新发送。</p>'
     }
     <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
       <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
       <input type="hidden" name="action" value="verify_code">
-      <input type="text" name="code" placeholder="6位验证码" autocomplete="one-time-code" inputmode="numeric" pattern="\\d{6}" required>
+      <div class="field">
+        <label for="profile-code">邮箱验证码</label>
+        <input id="profile-code" type="text" name="code" maxlength="6" autocomplete="one-time-code" inputmode="numeric" pattern="\\d{6}" required>
+      </div>
       <button type="submit">验证并继续</button>
     </form>
     <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
       <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
       <input type="hidden" name="action" value="send_code">
       <input type="hidden" name="email" value="${escapeHtml(options.email)}">
-      <button type="submit" class="secondary"${disableResend ? " disabled" : ""}>重新发送验证码</button>
+      <button id="resend-code" type="submit" class="secondary"${disableResend ? " disabled" : ""}>重新发送验证码</button>
     </form>
+    ${
+      disableResend
+        ? `<script nonce="${escapeHtml(getScriptNonce(response))}">
+      const resend = document.getElementById("resend-code");
+      const hint = document.getElementById("resend-status");
+      const deadline = Date.now() + ${resendCooldownSeconds} * 1000;
+      function updateResend() {
+        const seconds = Math.ceil((deadline - Date.now()) / 1000);
+        if (seconds > 0) {
+          resend.textContent = "重新发送验证码（" + seconds + " 秒）";
+          setTimeout(updateResend, 1000);
+          return;
+        }
+        resend.disabled = false;
+        resend.textContent = "重新发送验证码";
+        hint.textContent = "未收到验证码？可重新发送。";
+      }
+      hint.textContent = "未收到验证码？倒计时结束后可重新发送。";
+      updateResend();
+    </script>`
+        : ""
+    }
   `,
   );
 }
@@ -740,14 +460,17 @@ function consentView(
     .filter((entry) => entry.scopes.length > 0);
   const sections: string[] = [];
 
-  if (missingScopes.length > 0) {
+  if (
+    missingScopes.length > 0 &&
+    formatScopeList(missingScopes.join(" ")) !== formatScopeList(requestedScope)
+  ) {
     sections.push(
-      `<p><strong>申请范围：</strong>${escapeHtml(formatScopeList(missingScopes.join(" ")))}</p>`,
+      `<p><strong>新增权限：</strong>${escapeHtml(formatScopeList(missingScopes.join(" ")))}</p>`,
     );
   }
   if (missingClaims.length > 0) {
     sections.push(
-      `<p><strong>申请声明：</strong>${escapeHtml(missingClaims.join(", "))}</p>`,
+      `<p><strong>申请的身份信息：</strong>${escapeHtml(missingClaims.join(", "))}</p>`,
     );
   }
   if (missingResourceScopes.length > 0) {
@@ -760,17 +483,17 @@ function consentView(
         .join("")}</ul>`,
     );
   }
-  if (sections.length === 0) {
+  if (sections.length === 0 && missingScopes.length === 0) {
     sections.push('<p class="hint">没有额外申请的权限。</p>');
   }
 
   return renderPage(
-    "确认授权请求",
+    "确认授权",
     `
-    <h1>确认授权请求</h1>
+    <h1>确认授权</h1>
     <p class="hint">客户端 <strong>${escapeHtml(clientName)}</strong> 正在请求访问权限。</p>
     ${requestedScope ? `<p class="hint"><strong>请求范围：</strong>${escapeHtml(formatScopeList(requestedScope))}</p>` : ""}
-    ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
+    ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
     ${sections.join("")}
     <form class="login-form" method="post" action="/interaction/${encodeURIComponent(uid)}/consent" data-consent-form>
       <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
@@ -780,10 +503,10 @@ function consentView(
         正在完成授权请求，请稍候。
       </p>
       <button type="submit" name="action" value="approve" data-consent-submit>
-        <span class="button-label">允许</span>
-        <span class="button-loading">处理中...</span>
+        <span class="button-label">允许访问</span>
+        <span class="button-loading">正在处理…</span>
       </button>
-      <button type="submit" name="action" value="deny" class="secondary" data-consent-submit>拒绝</button>
+      <button type="submit" name="action" value="deny" class="secondary" data-consent-submit>拒绝访问</button>
     </form>
     <script nonce="${escapeHtml(scriptNonce)}">
       (() => {
@@ -985,7 +708,7 @@ async function resetEmailVerifyRateLimit(
 function serviceUnavailableView() {
   return renderPage(
     "服务暂不可用",
-    `<p class="error">限流服务暂时不可用，请稍后重试。</p>`,
+    `<p class="error" role="alert">限流服务暂时不可用，请稍后重试。</p>`,
   );
 }
 
@@ -1085,7 +808,7 @@ export function createInteractionRouter(
           .send(
             renderPage(
               "无效请求",
-              '<p class="error">CSRF 校验失败，请刷新后重试。</p>',
+              '<p class="error" role="alert">CSRF 校验失败，请刷新后重试。</p>',
             ),
           );
         return;
@@ -1147,7 +870,7 @@ export function createInteractionRouter(
           .send(
             renderPage(
               "无效请求",
-              '<p class="error">CSRF 校验失败，请刷新后重试。</p>',
+              '<p class="error" role="alert">CSRF 校验失败，请刷新后重试。</p>',
             ),
           );
         return;
@@ -1171,7 +894,7 @@ export function createInteractionRouter(
           .send(
             renderPage(
               "正在处理登录",
-              '<p class="error">当前登录请求正在处理中，请稍候重试。</p>',
+              '<p class="error" role="alert">当前登录请求正在处理中，请稍候重试。</p>',
             ),
           );
         return;
@@ -1220,7 +943,7 @@ export function createInteractionRouter(
             .send(
               renderPage(
                 "尝试过于频繁",
-                `<p class="error">${precheck.retryAfterSeconds} 秒后再试。</p>`,
+                `<p class="error" role="alert">${precheck.retryAfterSeconds} 秒后再试。</p>`,
               ),
             );
           return;
@@ -1320,7 +1043,7 @@ export function createInteractionRouter(
               .send(
                 renderPage(
                   "失败次数过多",
-                  `<p class="error">失败次数过多，请在 ${failure.retryAfterSeconds} 秒后重试。</p>`,
+                  `<p class="error" role="alert">失败次数过多，请在 ${failure.retryAfterSeconds} 秒后重试。</p>`,
                 ),
               );
             return;
@@ -1376,7 +1099,7 @@ export function createInteractionRouter(
       }
       if (pending.emailVerification) {
         response.status(200).send(
-          profileVerifyCodeView(uid, csrf, {
+          profileVerifyCodeView(response, uid, csrf, {
             email: pending.emailVerification.email,
             resendCooldownSeconds: getResendCooldownSeconds(
               pending.emailVerification.nextResendAt,
@@ -1427,7 +1150,7 @@ export function createInteractionRouter(
           .send(
             renderPage(
               "无效请求",
-              '<p class="error">CSRF 校验失败，请刷新后重试。</p>',
+              '<p class="error" role="alert">CSRF 校验失败，请刷新后重试。</p>',
             ),
           );
         return;
@@ -1491,7 +1214,7 @@ export function createInteractionRouter(
         ) {
           const csrf = issueCsrfToken(response, config, uid, "profile");
           response.status(429).send(
-            profileVerifyCodeView(uid, csrf, {
+            profileVerifyCodeView(response, uid, csrf, {
               email,
               error: `请在 ${pending.emailVerification.nextResendAt - now} 秒后再重试发送。`,
               resendCooldownSeconds:
@@ -1545,7 +1268,7 @@ export function createInteractionRouter(
             pending.emailVerification.email === email
           ) {
             response.status(429).send(
-              profileVerifyCodeView(uid, csrf, {
+              profileVerifyCodeView(response, uid, csrf, {
                 email,
                 error: errorMessage,
                 resendCooldownSeconds: retryAfterSeconds,
@@ -1621,7 +1344,7 @@ export function createInteractionRouter(
         }
         const csrf = issueCsrfToken(response, config, uid, "profile");
         response.status(200).send(
-          profileVerifyCodeView(uid, csrf, {
+          profileVerifyCodeView(response, uid, csrf, {
             email,
             notice: "验证码已发送，请前往邮箱查看。",
             resendCooldownSeconds: config.emailVerifyResendCooldownSeconds,
@@ -1652,7 +1375,7 @@ export function createInteractionRouter(
         if (!/^\d{6}$/.test(code)) {
           const csrf = issueCsrfToken(response, config, uid, "profile");
           response.status(400).send(
-            profileVerifyCodeView(uid, csrf, {
+            profileVerifyCodeView(response, uid, csrf, {
               email: verification.email,
               error: "请输入 6 位数字验证码。",
               resendCooldownSeconds: getResendCooldownSeconds(
@@ -1679,7 +1402,7 @@ export function createInteractionRouter(
         if (result.status === "incorrect") {
           const csrf = issueCsrfToken(response, config, uid, "profile");
           response.status(400).send(
-            profileVerifyCodeView(uid, csrf, {
+            profileVerifyCodeView(response, uid, csrf, {
               email: result.email,
               error: `验证码错误，还可尝试 ${result.attemptsRemaining} 次。`,
               resendCooldownSeconds: getResendCooldownSeconds(

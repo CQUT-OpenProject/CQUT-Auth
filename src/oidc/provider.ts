@@ -20,7 +20,7 @@ import { resolveTrustedKoaRequestIp } from "../request-ip.js";
 import { createAdapter } from "./adapter.js";
 import { renderBrandedPage } from "../pages/branded-page.js";
 import { verifyClientSecretDigest } from "../crypto.js";
-import { randomId, parseScope, escapeHtml } from "../utils.js";
+import { randomId, parseScope } from "../utils.js";
 import { initializeOidcClientsFromConfig } from "./client-config.js";
 import type { EmailSender } from "../email/email-sender.js";
 import { RuntimeEmailSender } from "../email/runtime-email-sender.js";
@@ -467,29 +467,30 @@ export function computeSessionTtlSeconds(
 }
 
 function asPublicSigningJwk(jwk: SigningJwk): SigningJwk {
-  const { d, p, q, dp, dq, qi, oth, priv, k, key_ops, ...publicJwk } =
-    jwk as SigningJwk & {
-      d?: string;
-      p?: string;
-      q?: string;
-      dp?: string;
-      dq?: string;
-      qi?: string;
-      oth?: unknown;
-      priv?: string;
-      k?: string;
-      key_ops?: string[];
-    };
-  void d;
-  void p;
-  void q;
-  void dp;
-  void dq;
-  void qi;
-  void oth;
-  void priv;
-  void k;
-  void key_ops;
+  const {
+    d: _d,
+    p: _p,
+    q: _q,
+    dp: _dp,
+    dq: _dq,
+    qi: _qi,
+    oth: _oth,
+    priv: _priv,
+    k: _k,
+    key_ops: _key_ops,
+    ...publicJwk
+  } = jwk as SigningJwk & {
+    d?: string;
+    p?: string;
+    q?: string;
+    dp?: string;
+    dq?: string;
+    qi?: string;
+    oth?: unknown;
+    priv?: string;
+    k?: string;
+    key_ops?: string[];
+  };
   return publicJwk;
 }
 
@@ -592,10 +593,11 @@ function renderLogoutConfirmationPage(form: string) {
     "确认退出登录",
     `
       <h1>确认退出登录</h1>
-      <p class="hint">请确认是否退出当前登录状态。</p>
+      <p class="hint">退出后，再次访问需要认证的应用时可能需要重新登录。</p>
       ${formWithExplicitLogout}
-      <button form="op.logoutForm" type="submit">继续退出</button>
+      <button form="op.logoutForm" type="submit">退出登录</button>
     `,
+    false,
   );
 }
 
@@ -603,9 +605,10 @@ function renderLogoutSuccessPage() {
   return renderBrandedPage(
     "已退出登录",
     `
-      <h1>你已退出登录。</h1>
-      <p class="hint">当前认证会话已安全结束。</p>
+      <h1>已退出登录</h1>
+      <p class="hint">可以关闭此页面。</p>
     `,
+    false,
   );
 }
 
@@ -897,7 +900,7 @@ export async function createOidcRuntime(
         "认证请求失败",
         `
           <h1>认证请求失败</h1>
-          <p class="error">${escapeHtml("认证请求未能完成，请刷新后重试。")}</p>
+          <p class="error" role="alert">请返回原应用，重新发起登录。</p>
         `,
       );
     },

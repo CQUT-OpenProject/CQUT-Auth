@@ -4,6 +4,7 @@ import {
   FlakyEmailSender,
   RateLimitUnavailableError,
   assert,
+  assertInlineScriptNonceMatchesCsp,
   createTestApp,
   extractCsrf,
   request,
@@ -139,6 +140,7 @@ test("email verification resend is blocked during cooldown window", async () => 
     emailSender,
     "email-verify-cooldown",
   );
+  assertInlineScriptNonceMatchesCsp(sendCode);
   const resendCsrf = extractCsrf(sendCode.text);
   const resend = await agent.post(profileLocation).type("form").send({
     csrf: resendCsrf,
