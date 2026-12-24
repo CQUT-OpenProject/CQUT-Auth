@@ -8,10 +8,14 @@ import request from "supertest";
 import { Pool } from "pg";
 import { ClientManagementService } from "../src/clients/client-management.service.js";
 import { ProjectAccessService } from "../src/projects/project-access.js";
-import { SYSTEM_PROJECT_ID } from "../src/persistence/contracts.js";
+import {
+  SYSTEM_PROJECT_ID,
+  type ActiveOidcClientRecord,
+} from "../src/persistence/contracts.js";
+import { createPersistence } from "../src/persistence/persistence.js";
 import { createOidcApp } from "../src/app.js";
 import { readConfig } from "../src/config.js";
-import type { PolicyValues } from "../src/runtime-policy.js";
+import { POLICY_KEYS, type PolicyValues } from "../src/runtime-policy.js";
 import {
   createClientSecretDigest,
   decryptJson,
@@ -41,434 +45,417 @@ export const PROD_KEY_SECRET = "prod-oidc-key-secret-0123456789abcdef";
 export const PROD_ARTIFACT_SECRET = "prod-oidc-artifact-secret-0123456789abcd";
 export const PROD_CSRF_SECRET = "prod-oidc-csrf-secret-0123456789abcdef";
 
+const ALL_SCOPES = [
+  "openid",
+  "profile",
+  "email",
+  "student",
+  "offline_access",
+] as const;
+
 export class FakeEmailSender implements EmailSender {
   readonly sentVerifications: SendVerificationCodeInput[] = [];
+  constructor(public shouldFail = false) {}
 
   async sendVerificationCode(input: SendVerificationCodeInput): Promise<void> {
+    if (this.shouldFail) throw new Error("email delivery unavailable");
     this.sentVerifications.push(input);
   }
 
-  latestCode(interactionUid: string, to: string): string | undefined {
-    for (
-      let index = this.sentVerifications.length - 1;
-      index >= 0;
-      index -= 1
-    ) {
-      const candidate = this.sentVerifications[index];
-      if (!candidate) {
-        continue;
-      }
-      if (candidate.interactionUid === interactionUid && candidate.to === to) {
-        return candidate.code;
-      }
-    }
-    return undefined;
+  latestCode(uid: string, to: string): string | undefined {
+    return [...this.sentVerifications]
+      .reverse()
+      .find((item) => item.interactionUid === uid && item.to === to)?.code;
   }
 }
 
-export class FlakyEmailSender implements EmailSender {
-  shouldFail = true;
-  readonly sentVerifications: SendVerificationCodeInput[] = [];
+export type FakeQueryResult = {
+  rows?: Record<string, unknown>[];
+  rowCount?: number;
+};
 
-  async sendVerificationCode(input: SendVerificationCodeInput): Promise<void> {
-    if (this.shouldFail) {
-      throw new Error("email delivery unavailable");
-    }
-    this.sentVerifications.push(input);
+export class FakePool {
+  readonly calls: Array<{ sql: string; values: unknown[] | undefined }> = [];
+  constructor(
+    private readonly responder: (
+      sql: string,
+      values: unknown[] | undefined,
+    ) => FakeQueryResult,
+  ) {}
+
+  async query(sql: string, values?: unknown[]) {
+    this.calls.push({ sql, values });
+    const { rows = [], rowCount } = this.responder(sql, values);
+    return { rows, rowCount: rowCount ?? rows.length };
+  }
+
+  async connect() {
+    return {
+      query: (sql: string, values?: unknown[]) => this.query(sql, values),
+      release: () => undefined,
+    };
   }
 }
 
-export function extractInteractionUid(interactionLocation: string) {
-  const match = interactionLocation.match(/^\/interaction\/([^/?#]+)/);
-  assert.ok(match?.[1]);
-  return decodeURIComponent(match[1]);
-}
-
-export function extractCsrf(html: string) {
-  const match = html.match(/name="csrf" value="([^"]+)"/);
+function requireMatch(text: string, pattern: RegExp) {
+  const match = text.match(pattern);
   assert.ok(match?.[1]);
   return match[1];
 }
 
-export function extractConsentAction(html: string) {
-  const match = html.match(/action="([^"]*\/consent)"/);
-  assert.ok(match?.[1]);
-  return match[1];
-}
-
-export function extractFormAction(html: string) {
-  const match = html.match(/<form[^>]+action="([^"]+)"/i);
-  return match?.[1];
-}
+export const extractInteractionUid = (location: string) =>
+  decodeURIComponent(requireMatch(location, /^\/interaction\/([^/?#]+)/));
+export const extractCsrf = (html: string) =>
+  requireMatch(html, /name="csrf" value="([^"]+)"/);
+export const extractConsentAction = (html: string) =>
+  requireMatch(html, /action="([^"]*\/consent)"/);
+export const extractFormAction = (html: string) =>
+  html.match(/<form[^>]+action="([^"]+)"/i)?.[1];
 
 export function extractHiddenFormInputs(html: string) {
   const inputs: Record<string, string> = {};
-  const tags = html.match(/<input[^>]*type="hidden"[^>]*>/gi) ?? [];
-  for (const tag of tags) {
+  for (const tag of html.match(/<input[^>]*type="hidden"[^>]*>/gi) ?? []) {
     const name = tag.match(/name="([^"]+)"/i)?.[1];
-    if (!name) {
-      continue;
-    }
-    inputs[name] = tag.match(/value="([^"]*)"/i)?.[1] ?? "";
+    if (name) inputs[name] = tag.match(/value="([^"]*)"/i)?.[1] ?? "";
   }
   return inputs;
 }
 
-export function getSetCookieValue(
-  response: request.Response,
-  name: string,
-): string | undefined {
-  const cookies = response.headers["set-cookie"] as string[] | undefined;
-  if (!cookies) {
-    return undefined;
-  }
+export function getSetCookieValue(res: request.Response, name: string) {
   const prefix = `${name}=`;
-  for (const header of cookies) {
-    if (!header.startsWith(prefix)) {
-      continue;
-    }
-    const end = header.indexOf(";");
-    return header.slice(prefix.length, end >= 0 ? end : undefined);
-  }
-  return undefined;
+  const header = (res.headers["set-cookie"] as string[] | undefined)?.find(
+    (entry) => entry.startsWith(prefix),
+  );
+  if (!header) return undefined;
+  const end = header.indexOf(";");
+  return header.slice(prefix.length, end >= 0 ? end : undefined);
 }
 
 export function assertApplicationSecurityHeaders(
-  response: request.Response,
-  options: { expectClientRedirectFormAction?: boolean } = {},
+  res: request.Response,
+  expectClientRedirect = false,
 ) {
-  const csp = response.headers["content-security-policy"] as string;
-  assert.match(csp, /default-src 'none'/);
-  assert.match(csp, /base-uri 'none'/);
-  assert.match(csp, /object-src 'none'/);
-  assert.match(csp, /frame-ancestors 'none'/);
-  assert.match(csp, /form-action 'self'/);
-  if (options.expectClientRedirectFormAction) {
+  const csp = res.headers["content-security-policy"] as string;
+  for (const re of [
+    /default-src 'none'/,
+    /base-uri 'none'/,
+    /object-src 'none'/,
+    /frame-ancestors 'none'/,
+    /form-action 'self'/,
+  ]) {
+    assert.match(csp, re);
+  }
+  if (expectClientRedirect) {
     assert.match(csp, /form-action [^;]*http:\/\/localhost:3002/);
   }
   assert.doesNotMatch(csp, /form-action [^;]*\*/);
-  assert.equal(response.headers["x-frame-options"], "DENY");
-  assert.equal(response.headers["referrer-policy"], "no-referrer");
-  assert.equal(response.headers["x-content-type-options"], "nosniff");
+  assert.equal(res.headers["x-frame-options"], "DENY");
+  assert.equal(res.headers["referrer-policy"], "no-referrer");
+  assert.equal(res.headers["x-content-type-options"], "nosniff");
 }
 
-export function assertLogoutPageSecurityHeaders(response: request.Response) {
-  assertApplicationSecurityHeaders(response, {
-    expectClientRedirectFormAction: false,
-  });
+export function assertInlineScriptNonceMatchesCsp(res: request.Response) {
+  const nonce = res.text.match(/<script nonce="([^"]+)">/)?.[1];
+  const cspNonce = (res.headers["content-security-policy"] as string).match(
+    /script-src 'nonce-([^']+)'/,
+  )?.[1];
+  assert.ok(nonce);
+  assert.equal(nonce, cspNonce);
 }
 
-export function assertInlineScriptNonceMatchesCsp(response: request.Response) {
-  const scriptNonce = response.text.match(/<script nonce="([^"]+)">/)?.[1];
-  const cspNonce = (
-    response.headers["content-security-policy"] as string
-  ).match(/script-src 'nonce-([^']+)'/)?.[1];
-  assert.ok(scriptNonce);
-  assert.equal(scriptNonce, cspNonce);
-}
-
-export function tamperToken(token: string) {
-  if (token.length === 0) {
-    return token;
-  }
-  const suffix = token.endsWith("a") ? "b" : "a";
-  return `${token.slice(0, -1)}${suffix}`;
-}
+export const tamperToken = (token: string) =>
+  token.length
+    ? `${token.slice(0, -1)}${token.endsWith("a") ? "b" : "a"}`
+    : token;
 
 export function decodeJwtPayload(token: string) {
   const [, payload] = token.split(".");
-  if (typeof payload !== "string") {
-    throw new Error("JWT payload segment is missing");
-  }
+  assert.equal(typeof payload, "string", "JWT payload segment is missing");
   return JSON.parse(
-    Buffer.from(payload, "base64url").toString("utf8"),
+    Buffer.from(payload!, "base64url").toString("utf8"),
   ) as Record<string, unknown>;
 }
 
 export function normalizeActionPath(action: string) {
-  if (/^https?:\/\//.test(action)) {
-    const url = new URL(action);
-    return `${url.pathname}${url.search}`;
-  }
-  return action;
+  if (!/^https?:\/\//.test(action)) return action;
+  const url = new URL(action);
+  return `${url.pathname}${url.search}`;
 }
 
 export function withHeaders(
-  testRequest: request.Test,
+  req: request.Test,
   headers?: Record<string, string>,
 ) {
-  if (!headers) {
-    return testRequest;
-  }
-  for (const [name, value] of Object.entries(headers)) {
-    testRequest.set(name, value);
-  }
-  return testRequest;
+  for (const [k, v] of Object.entries(headers ?? {})) req.set(k, v);
+  return req;
 }
 
-export async function createTestApp(): Promise<{
-  app: Awaited<ReturnType<typeof createOidcApp>>["app"];
-  state: Awaited<ReturnType<typeof createOidcApp>>["state"];
-  emailSender: FakeEmailSender;
-}>;
-export async function createTestApp(overrides: NodeJS.ProcessEnv): Promise<{
-  app: Awaited<ReturnType<typeof createOidcApp>>["app"];
-  state: Awaited<ReturnType<typeof createOidcApp>>["state"];
-  emailSender: FakeEmailSender;
-}>;
-export async function createTestApp<T extends EmailSender>(
-  overrides: NodeJS.ProcessEnv,
-  options: { emailSender: T },
-): Promise<{
-  app: Awaited<ReturnType<typeof createOidcApp>>["app"];
-  state: Awaited<ReturnType<typeof createOidcApp>>["state"];
-  emailSender: T;
-}>;
-export async function createTestApp(
-  overrides: NodeJS.ProcessEnv = {},
-  options: { emailSender?: EmailSender } = {},
-) {
-  const emailSender = options.emailSender ?? new FakeEmailSender();
-  const clientsConfigPath =
-    overrides["OIDC_CLIENTS_CONFIG_PATH"] ??
-    (await writeTestClientsConfig({ autoConsent: true }));
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    APP_ENV: "test",
-    AUTH_PROVIDER: "mock",
-    OIDC_COOKIE_SECURE: "false",
-    OIDC_ISSUER: "http://127.0.0.1:3003",
-    OIDC_KEY_ENCRYPTION_SECRET: "test-oidc-key-secret",
-    OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-oidc-artifact-secret",
-    OIDC_CLIENT_SECRET_ROTATE_MINIMUM_INTERVAL_SECONDS: "0",
-    OIDC_CLIENTS_CONFIG_PATH: clientsConfigPath,
-    ...overrides,
-  };
-  const appWithState = await createOidcApp(env, {
-    emailSender,
-    runtimePolicyOverrides: testPolicyOverrides(overrides),
-  });
-  return {
-    ...appWithState,
-    emailSender,
-  };
-}
+export const postForm = (
+  target: any,
+  path: string,
+  form: Record<string, unknown>,
+  headers?: Record<string, string>,
+): request.Test =>
+  withHeaders(target.post(path), headers).type("form").send(form);
 
 export function testPolicyOverrides(
   env: NodeJS.ProcessEnv,
 ): Partial<PolicyValues> {
-  const names: Record<string, keyof PolicyValues> = {
-    OIDC_CSRF_TOKEN_TTL_SECONDS: "csrfTokenTtlSeconds",
-    OIDC_SESSION_TTL_SECONDS: "sessionTtlSeconds",
-    OIDC_SESSION_IDLE_TTL_SECONDS: "sessionIdleTtlSeconds",
-    OIDC_INTERACTION_TTL_SECONDS: "interactionTtlSeconds",
-    OIDC_EMAIL_VERIFY_CODE_TTL_SECONDS: "emailVerifyCodeTtlSeconds",
-    OIDC_EMAIL_VERIFY_RESEND_COOLDOWN_SECONDS:
-      "emailVerifyResendCooldownSeconds",
-    OIDC_EMAIL_VERIFY_MAX_ATTEMPTS: "emailVerifyMaxAttempts",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_SUBJECT_MAX: "emailVerifyRateLimitSubjectMax",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_SUBJECT_WINDOW_SECONDS:
-      "emailVerifyRateLimitSubjectWindowSeconds",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_EMAIL_MAX: "emailVerifyRateLimitEmailMax",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_EMAIL_WINDOW_SECONDS:
-      "emailVerifyRateLimitEmailWindowSeconds",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_DOMAIN_MAX: "emailVerifyRateLimitDomainMax",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_DOMAIN_WINDOW_SECONDS:
-      "emailVerifyRateLimitDomainWindowSeconds",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_IP_MAX: "emailVerifyRateLimitIpMax",
-    OIDC_EMAIL_VERIFY_RATE_LIMIT_IP_WINDOW_SECONDS:
-      "emailVerifyRateLimitIpWindowSeconds",
-    OIDC_LOGIN_RATE_LIMIT_MAX: "loginRateLimitMax",
-    OIDC_LOGIN_RATE_LIMIT_WINDOW_SECONDS: "loginRateLimitWindowSeconds",
-    OIDC_LOGIN_FAILURE_LIMIT: "loginFailureLimit",
-    OIDC_LOGIN_FAILURE_WINDOW_SECONDS: "loginFailureWindowSeconds",
-    OIDC_TOKEN_RATE_LIMIT_MAX: "tokenRateLimitMax",
-    OIDC_TOKEN_RATE_LIMIT_WINDOW_SECONDS: "tokenRateLimitWindowSeconds",
-    OIDC_CLIENT_SECRET_ROTATE_MINIMUM_INTERVAL_SECONDS:
-      "clientSecretRotateMinimumIntervalSeconds",
-  };
-  const result: Partial<PolicyValues> = {};
-  for (const [name, key] of Object.entries(names)) {
-    if (env[name] !== undefined) {
-      (result as Record<string, number>)[key] = Number(env[name]);
+  const result: Record<string, number | boolean> = {};
+  for (const key of POLICY_KEYS) {
+    const val =
+      env[`OIDC_${key.replace(/[A-Z]/g, (c) => `_${c}`).toUpperCase()}`];
+    if (val !== undefined) {
+      result[key] =
+        val === "true" || val === "false" ? val === "true" : Number(val);
     }
   }
-  return result;
+  return result as Partial<PolicyValues>;
 }
 
-export function createProductionConfigEnv(
+export function writeClientsConfigFile(document: object, prefix = "oidc-") {
+  const filePath = join(mkdtempSync(join(tmpdir(), prefix)), "clients.json");
+  writeFileSync(filePath, `${JSON.stringify(document, null, 2)}\n`, "utf8");
+  return filePath;
+}
+
+export type TestAppContext<T extends EmailSender = FakeEmailSender> = {
+  app: Awaited<ReturnType<typeof createOidcApp>>["app"];
+  state: Awaited<ReturnType<typeof createOidcApp>>["state"];
+  emailSender: T;
+};
+
+let cachedDemoDigest: Promise<string> | undefined;
+const demoDigest = () =>
+  (cachedDemoDigest ??= createClientSecretDigest(TEST_DEMO_CLIENT_SECRET));
+
+export async function createTestApp<T extends EmailSender = FakeEmailSender>(
   overrides: NodeJS.ProcessEnv = {},
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    APP_ENV: "production",
-    AUTH_PROVIDER: "cqut",
-    OIDC_ISSUER: "https://auth.example.com",
-    OIDC_CLIENTS_CONFIG_PATH: "/app/config/oidc-clients.json",
-    OIDC_KEY_ENCRYPTION_SECRET: PROD_KEY_SECRET,
-    OIDC_ARTIFACT_ENCRYPTION_SECRET: PROD_ARTIFACT_SECRET,
-    OIDC_COOKIE_KEYS:
-      "prod-oidc-cookie-key-a-0123456789,prod-oidc-cookie-key-b-0123456789",
-    OIDC_CSRF_SIGNING_SECRET: PROD_CSRF_SECRET,
-    OIDC_ARTIFACT_CLEANUP_ENABLED: "true",
-    DATABASE_URL: "postgres://127.0.0.1:5432/oidc",
-    REDIS_URL: "redis://127.0.0.1:6379",
-    OIDC_ALLOW_IN_MEMORY_STORE: "false",
-    OIDC_RATE_LIMIT_FAIL_CLOSED: "true",
+  options: { emailSender?: T } = {},
+): Promise<TestAppContext<T>> {
+  const emailSender = (options.emailSender ?? new FakeEmailSender()) as T;
+  const clientsPath =
+    overrides["OIDC_CLIENTS_CONFIG_PATH"] ??
+    writeClientsConfigFile({
+      clients: [
+        {
+          clientId: "demo-site",
+          clientSecretDigest: await demoDigest(),
+          grantTypes: ["authorization_code", "refresh_token"],
+          scopeWhitelist: [...ALL_SCOPES],
+          redirectUris: [TEST_REDIRECT_URI],
+          postLogoutRedirectUris: [TEST_POST_LOGOUT_REDIRECT_URI],
+          autoConsent: true,
+          status: "active",
+        },
+      ],
+    });
+  const appWithState = await createOidcApp(
+    {
+      ...process.env,
+      APP_ENV: "test",
+      AUTH_PROVIDER: "mock",
+      OIDC_COOKIE_SECURE: "false",
+      OIDC_ISSUER: "http://127.0.0.1:3003",
+      OIDC_KEY_ENCRYPTION_SECRET: "test-oidc-key-secret",
+      OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-oidc-artifact-secret",
+      OIDC_CLIENT_SECRET_ROTATE_MINIMUM_INTERVAL_SECONDS: "0",
+      OIDC_CLIENTS_CONFIG_PATH: clientsPath,
+      ...overrides,
+    },
+    {
+      emailSender,
+      runtimePolicyOverrides: {
+        clientSecretRotateMinimumIntervalSeconds: 0,
+        ...testPolicyOverrides(overrides),
+      },
+    },
+  );
+  return { ...appWithState, emailSender };
+}
+
+export async function withTestApp<T extends EmailSender = FakeEmailSender>(
+  fn: (ctx: TestAppContext<T>) => Promise<void>,
+  overrides: NodeJS.ProcessEnv = {},
+  options: { emailSender?: T } = {},
+) {
+  const ctx = await createTestApp(overrides, options);
+  try {
+    await fn(ctx);
+  } finally {
+    await ctx.state.persistence.runtime.close();
+  }
+}
+
+export async function withRateLimitFault(
+  state: { rateLimitService: { consume: (...args: any[]) => Promise<any> } },
+  matcher: string,
+  mode: "unavailable" | "deny",
+  fn: (setActive: (active: boolean) => void) => Promise<void>,
+) {
+  const original = state.rateLimitService.consume.bind(state.rateLimitService);
+  let active = false;
+  state.rateLimitService.consume = async (
+    key: string,
+    max: number,
+    win: number,
+  ) => {
+    if (active && key.includes(matcher)) {
+      if (mode === "unavailable") throw new RateLimitUnavailableError();
+      return { allowed: false, retryAfterSeconds: 60 };
+    }
+    return original(key, max, win);
+  };
+  try {
+    await fn((next) => {
+      active = next;
+    });
+  } finally {
+    state.rateLimitService.consume = original;
+  }
+}
+
+export const createTestPersistence = (overrides: NodeJS.ProcessEnv = {}) =>
+  createPersistence(
+    readConfig({
+      APP_ENV: "test",
+      AUTH_PROVIDER: "mock",
+      OIDC_COOKIE_SECURE: "false",
+      OIDC_ISSUER: "http://127.0.0.1:3003",
+      OIDC_KEY_ENCRYPTION_SECRET: "test-oidc-key-secret",
+      OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-oidc-artifact-secret",
+      OIDC_ARTIFACT_CLEANUP_ENABLED: "true",
+      ...overrides,
+    }),
+  );
+
+export async function seedTestSubject(
+  identity: {
+    createSubjectWithIdentity: (s: any, i: any) => Promise<unknown>;
+    upsertProfile?: (p: any) => Promise<unknown>;
+  },
+  subjectId: string,
+  opts: {
+    schoolUid?: string;
+    identityKey?: string;
+    now?: string;
+    displayName?: string;
+  } = {},
+) {
+  const now = opts.now ?? new Date().toISOString();
+  const schoolUid = opts.schoolUid ?? subjectId;
+  await identity.createSubjectWithIdentity(
+    { subjectId, status: "active", createdAt: now, updatedAt: now },
+    {
+      subjectId,
+      provider: "mock",
+      schoolUid,
+      identityKey: opts.identityKey ?? `mock:${schoolUid}`,
+      currentStudentStatus: "active",
+      school: "cqut",
+      createdAt: now,
+      updatedAt: now,
+    },
+  );
+  if (opts.displayName !== undefined && identity.upsertProfile) {
+    await identity.upsertProfile({
+      subjectId,
+      preferredUsername: schoolUid,
+      displayName: opts.displayName,
+      emailVerified: false,
+      updatedAt: now,
+    });
+  }
+}
+
+export const createProductionConfigEnv = (
+  overrides: NodeJS.ProcessEnv = {},
+): NodeJS.ProcessEnv => ({
+  APP_ENV: "production",
+  AUTH_PROVIDER: "cqut",
+  OIDC_ISSUER: "https://auth.example.com",
+  OIDC_CLIENTS_CONFIG_PATH: "/app/config/oidc-clients.json",
+  OIDC_KEY_ENCRYPTION_SECRET: PROD_KEY_SECRET,
+  OIDC_ARTIFACT_ENCRYPTION_SECRET: PROD_ARTIFACT_SECRET,
+  OIDC_COOKIE_KEYS:
+    "prod-oidc-cookie-key-a-0123456789,prod-oidc-cookie-key-b-0123456789",
+  OIDC_CSRF_SIGNING_SECRET: PROD_CSRF_SECRET,
+  OIDC_ARTIFACT_CLEANUP_ENABLED: "true",
+  DATABASE_URL: "postgres://127.0.0.1:5432/oidc",
+  REDIS_URL: "redis://127.0.0.1:6379",
+  OIDC_ALLOW_IN_MEMORY_STORE: "false",
+  OIDC_RATE_LIMIT_FAIL_CLOSED: "true",
+  ...overrides,
+});
+
+export function authQuery(overrides: Record<string, string | undefined> = {}) {
+  const query: Record<string, string | undefined> = {
+    client_id: "demo-site",
+    redirect_uri: TEST_REDIRECT_URI,
+    response_type: "code",
+    scope: "openid profile",
+    prompt: "consent",
+    state: "test-state",
+    nonce: "test-nonce",
+    code_challenge: sha256Base64Url(
+      "default-verifier-1234567890-default-verifier-1234567890",
+    ),
+    code_challenge_method: "S256",
     ...overrides,
   };
-  return env;
+  return Object.fromEntries(
+    Object.entries(query).filter(([, v]) => v !== undefined),
+  ) as Record<string, string>;
 }
 
-export async function writeTestClientsConfig(
-  patch: Partial<{
-    clientSecretDigest: string | undefined;
-    redirectUris: string[];
-    postLogoutRedirectUris: string[];
-    autoConsent: boolean;
-    status: "active" | "disabled";
-  }> = {},
+export function postToken(
+  app: Parameters<typeof request>[0],
+  body: Record<string, unknown>,
+  options: {
+    basicAuth?: [string, string] | true;
+    headers?: Record<string, string>;
+  } = {},
 ) {
-  const directory = mkdtempSync(join(tmpdir(), "oidc-clients-"));
-  const configPath = join(directory, "oidc-clients.json");
-  const clientSecretDigest =
-    patch.clientSecretDigest ??
-    (await createClientSecretDigest(TEST_DEMO_CLIENT_SECRET));
-  const payload = {
-    clients: [
-      {
-        clientId: "demo-site",
-        clientSecretDigest,
-        grantTypes: ["authorization_code", "refresh_token"],
-        scopeWhitelist: [
-          "openid",
-          "profile",
-          "email",
-          "student",
-          "offline_access",
-        ],
-        redirectUris: patch.redirectUris ?? [TEST_REDIRECT_URI],
-        postLogoutRedirectUris: patch.postLogoutRedirectUris ?? [
-          TEST_POST_LOGOUT_REDIRECT_URI,
-        ],
-        autoConsent: patch.autoConsent ?? false,
-        status: patch.status ?? "active",
-      },
-    ],
-  };
-  writeFileSync(configPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-  return configPath;
-}
-
-export async function followToRedirectUriOrigin(
-  agent: any,
-  response: request.Response,
-  redirectUri: string,
-) {
-  const expectedOrigin = new URL(redirectUri).origin;
-  let current = response;
-  let hops = 0;
-  while (current.status >= 300 && current.status < 400) {
-    hops += 1;
-    assert.ok(hops <= 20, "too many redirect hops");
-    const location = current.headers["location"];
-    assert.ok(location);
-    if (/^https?:\/\//.test(location)) {
-      const url = new URL(location);
-      if (url.origin === expectedOrigin) {
-        return location;
-      }
-      current = await agent.get(`${url.pathname}${url.search}`);
-      continue;
-    }
-    current = await agent.get(location);
+  let req = withHeaders(request(app).post("/token"), options.headers);
+  if (options.basicAuth) {
+    const [id, secret] =
+      options.basicAuth === true
+        ? ["demo-site", TEST_DEMO_CLIENT_SECRET]
+        : options.basicAuth;
+    req = req.auth(id, secret, { type: "basic" });
   }
-  throw new Error("expected external redirect");
+  return req.type("form").send(body);
 }
 
-export async function runAuthorizationFlow(
-  agent: any,
-  emailSender: FakeEmailSender,
-  state = "state-1",
-) {
-  const { response, codeVerifier } = await authorizeThroughProfile(
-    agent,
-    emailSender,
-    state,
-    "openid profile email student offline_access",
-  );
-  const externalRedirect = await followToRedirectUriOrigin(
-    agent,
-    response,
-    TEST_REDIRECT_URI,
-  );
-  const callbackUrl = new URL(externalRedirect);
-  assert.equal(callbackUrl.origin + callbackUrl.pathname, TEST_REDIRECT_URI);
-  assert.equal(callbackUrl.searchParams.get("state"), state);
-  const code = callbackUrl.searchParams.get("code");
-  assert.ok(code);
-
-  return {
-    code: code as string,
-    codeVerifier,
-  };
-}
-
-export async function disableDemoAutoConsent(state: {
-  persistence: {
-    clients: { upsertOidcClient: (client: any) => Promise<unknown> };
-  };
-}) {
-  await upsertDemoClient(state);
-}
-
-export async function upsertDemoClient(
-  state: {
-    persistence: {
-      clients: { upsertOidcClient: (client: any) => Promise<unknown> };
-    };
-  },
-  patch: Partial<{
-    clientSecretDigest: string | undefined;
-    redirectUris: string[];
-    postLogoutRedirectUris: string[];
-    status: "active" | "disabled";
-    autoConsent: boolean;
-  }> = {},
-) {
+export function buildTestClientRecord(
+  clientId: string,
+  overrides: Partial<ActiveOidcClientRecord> = {},
+): ActiveOidcClientRecord {
   const now = new Date().toISOString();
-  const clientSecretDigest =
-    patch.clientSecretDigest ??
-    (await createClientSecretDigest(TEST_DEMO_CLIENT_SECRET));
-  const redirectUris = patch.redirectUris ?? [TEST_REDIRECT_URI];
-  const postLogoutRedirectUris = patch.postLogoutRedirectUris ?? [
+  const redirectUris = overrides.redirectUris ?? [TEST_REDIRECT_URI];
+  const postLogoutRedirectUris = overrides.postLogoutRedirectUris ?? [
     TEST_POST_LOGOUT_REDIRECT_URI,
   ];
-  const scopeWhitelist = [
-    "openid",
-    "profile",
-    "email",
-    "student",
-    "offline_access",
-  ] as const;
-  await state.persistence.clients.upsertOidcClient({
-    clientId: "demo-site",
-    clientSecretDigests: [clientSecretDigest],
-    displayName: "Demo Site",
+  const scopeWhitelist = overrides.scopeWhitelist ?? [...ALL_SCOPES];
+  return {
+    clientId,
+    clientSecretDigests: [],
+    displayName: clientId,
     description: "",
     projectId: "system",
     createdBySubjectId: null,
     clientType: "web",
-    lifecycleStatus: patch.status ?? "active",
+    lifecycleStatus: "active",
     activeRevisionId: 0,
     authorizationGeneration: 1,
     activeRevision: {
       revisionId: 0,
-      clientId: "demo-site",
+      clientId,
       revisionNumber: 1,
       status: "approved",
       redirectUris,
       postLogoutRedirectUris,
-      scopeWhitelist: [...scopeWhitelist],
+      scopeWhitelist,
       createdAt: now,
       updatedAt: now,
       version: 1,
@@ -479,76 +466,62 @@ export async function upsertDemoClient(
     postLogoutRedirectUris,
     grantTypes: ["authorization_code", "refresh_token"],
     responseTypes: ["code"],
-    scopeWhitelist: [...scopeWhitelist],
-    requirePkce: true,
-    allowRefreshTokenForPublicClient: false,
-    autoConsent: patch.autoConsent ?? false,
-    createdAt: now,
-    updatedAt: now,
-    version: 1,
-  });
-}
-
-export async function upsertPublicNoneClient(
-  state: {
-    persistence: {
-      clients: { upsertOidcClient: (client: any) => Promise<unknown> };
-    };
-  },
-  clientId: string,
-  patch: Partial<{
-    grantTypes: string[];
-    scopeWhitelist: Array<
-      "openid" | "profile" | "email" | "offline_access" | "student"
-    >;
-    allowRefreshTokenForPublicClient: boolean;
-  }> = {},
-) {
-  const now = new Date().toISOString();
-  const scopeWhitelist = patch.scopeWhitelist ?? [
-    "openid",
-    "profile",
-    "email",
-    "student",
-  ];
-  await state.persistence.clients.upsertOidcClient({
-    clientId,
-    clientSecretDigests: [],
-    displayName: clientId,
-    description: "",
-    projectId: "system",
-    createdBySubjectId: null,
-    clientType: "spa",
-    lifecycleStatus: "active",
-    activeRevisionId: 0,
-    authorizationGeneration: 1,
-    activeRevision: {
-      revisionId: 0,
-      clientId,
-      revisionNumber: 1,
-      status: "approved",
-      redirectUris: [TEST_REDIRECT_URI],
-      postLogoutRedirectUris: [TEST_POST_LOGOUT_REDIRECT_URI],
-      scopeWhitelist,
-      createdAt: now,
-      updatedAt: now,
-      version: 1,
-    },
-    applicationType: "web",
-    tokenEndpointAuthMethod: "none",
-    redirectUris: [TEST_REDIRECT_URI],
-    postLogoutRedirectUris: [TEST_POST_LOGOUT_REDIRECT_URI],
-    grantTypes: patch.grantTypes ?? ["refresh_token"],
-    responseTypes: ["code"],
     scopeWhitelist,
     requirePkce: true,
-    allowRefreshTokenForPublicClient:
-      patch.allowRefreshTokenForPublicClient ?? true,
+    allowRefreshTokenForPublicClient: false,
     autoConsent: false,
     createdAt: now,
     updatedAt: now,
     version: 1,
-  });
+    ...overrides,
+  };
+}
+
+type ClientStoreState = {
+  persistence: {
+    clients: { upsertOidcClient: (client: any) => Promise<unknown> };
+  };
+};
+
+export async function upsertDemoClient(
+  state: ClientStoreState,
+  patch: Partial<{
+    clientSecretDigest: string;
+    redirectUris: string[];
+    postLogoutRedirectUris: string[];
+    status: "active" | "disabled";
+    autoConsent: boolean;
+  }> = {},
+) {
+  await state.persistence.clients.upsertOidcClient(
+    buildTestClientRecord("demo-site", {
+      displayName: "Demo Site",
+      clientSecretDigests: [patch.clientSecretDigest ?? (await demoDigest())],
+      lifecycleStatus: patch.status ?? "active",
+      autoConsent: patch.autoConsent ?? false,
+      ...(patch.redirectUris ? { redirectUris: patch.redirectUris } : {}),
+      ...(patch.postLogoutRedirectUris
+        ? { postLogoutRedirectUris: patch.postLogoutRedirectUris }
+        : {}),
+    }),
+  );
+}
+
+export async function upsertPublicNoneClient(
+  state: ClientStoreState,
+  clientId: string,
+  patch: Partial<ActiveOidcClientRecord> = {},
+) {
+  await state.persistence.clients.upsertOidcClient(
+    buildTestClientRecord(clientId, {
+      clientType: "spa",
+      tokenEndpointAuthMethod: "none",
+      scopeWhitelist: ["openid", "profile", "email", "student"],
+      grantTypes: ["refresh_token"],
+      allowRefreshTokenForPublicClient: true,
+      ...patch,
+    }),
+  );
 }
 
 export async function waitFor(
@@ -558,128 +531,152 @@ export async function waitFor(
 ): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (await check()) {
-      return;
-    }
+    if (await check()) return;
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error("timeout waiting for condition");
 }
 
-export async function followToConsentPage(
+async function followRedirects(
   agent: any,
   response: request.Response,
+  expectedOrigin?: string,
 ) {
   let current = response;
-  let hops = 0;
-  while (current.status >= 300 && current.status < 400) {
-    hops += 1;
-    assert.ok(hops <= 20, "too many redirect hops before consent page");
+  for (let hops = 1; current.status >= 300 && current.status < 400; hops += 1) {
+    assert.ok(hops <= 20, "too many redirect hops");
     const location = current.headers["location"];
     assert.ok(location);
-    if (/^https?:\/\//.test(location)) {
-      const url = new URL(location);
-      current = await agent.get(`${url.pathname}${url.search}`);
-      continue;
+    if (
+      expectedOrigin &&
+      /^https?:\/\//.test(location) &&
+      new URL(location).origin === expectedOrigin
+    ) {
+      return location;
     }
-    current = await agent.get(location);
+    current = await agent.get(normalizeActionPath(location));
   }
+  if (expectedOrigin) throw new Error("expected external redirect");
   assert.equal(current.status, 200);
-  assert.match(current.text, /确认授权请求/);
   return current.text;
 }
 
-export async function authorizeThroughProfile(
+export const followToRedirectUriOrigin = (
   agent: any,
-  emailSender: FakeEmailSender,
-  state: string,
-  scope = "openid profile",
-) {
-  const verifier = "manual-verifier-1234567890-manual-verifier-1234567890";
-  const challenge = sha256Base64Url(verifier);
-  const authorize = await agent.get("/auth").query({
-    client_id: "demo-site",
-    redirect_uri: TEST_REDIRECT_URI,
-    response_type: "code",
-    scope,
-    prompt: "consent",
-    state,
-    nonce: "manual-nonce",
-    code_challenge: challenge,
-    code_challenge_method: "S256",
-  });
-  assert.ok(authorize.status === 302 || authorize.status === 303);
-  assert.match(authorize.headers["location"] as string, /^\/interaction\//);
+  res: request.Response,
+  redirectUri: string,
+) => followRedirects(agent, res, new URL(redirectUri).origin);
 
-  const interactionLocation = authorize.headers["location"] as string;
-  const loginPage = await agent.get(interactionLocation);
-  assert.equal(loginPage.status, 200);
-  const loginCsrf = extractCsrf(loginPage.text);
-  const login = await agent
-    .post(`${interactionLocation}/login`)
-    .type("form")
-    .send({
-      csrf: loginCsrf,
-      account: TEST_LOGIN_ACCOUNT,
-      password: TEST_LOGIN_PASSWORD,
-    });
-  assert.ok(login.status === 302 || login.status === 303);
-  if (!scope.split(/\s+/).includes("email")) {
-    return {
-      response: login,
-      codeVerifier: verifier,
-      profileLocation: undefined,
-      interactionUid: extractInteractionUid(interactionLocation),
-    };
-  }
-  assert.match(
-    login.headers["location"] as string,
-    /\/interaction\/.+\/profile/,
+export const followToConsentPage = (agent: any, res: request.Response) =>
+  followRedirects(agent, res);
+
+export async function openLoginInteraction(
+  agent: any,
+  state = "login-state-1",
+  headers?: Record<string, string>,
+  scope = "openid profile email",
+): Promise<{ interactionLocation: string; loginPage: request.Response }> {
+  const authorize = await withHeaders(agent.get("/auth"), headers).query(
+    authQuery({ scope, state, nonce: "nonce-login-1" }),
   );
-
-  const profileLocation = login.headers["location"] as string;
-  const interactionUid = extractInteractionUid(interactionLocation);
-  const profilePage = await agent.get(profileLocation);
-  assert.equal(profilePage.status, 200);
-  const profileCsrf = extractCsrf(profilePage.text);
-  const sendCode = await agent.post(profileLocation).type("form").send({
-    csrf: profileCsrf,
-    action: "send_code",
-    email: "demo@example.com",
-  });
-  assert.equal(sendCode.status, 200);
-  const verifyCsrf = extractCsrf(sendCode.text);
-  const sentCode = emailSender.latestCode(interactionUid, "demo@example.com");
-  assert.equal(typeof sentCode, "string");
-  const profile = await agent.post(profileLocation).type("form").send({
-    csrf: verifyCsrf,
-    action: "verify_code",
-    code: sentCode,
-  });
-  return {
-    response: profile,
-    codeVerifier: verifier,
-    profileLocation,
-    interactionUid,
-  };
+  assert.ok(authorize.status === 302 || authorize.status === 303);
+  const interactionLocation = authorize.headers["location"] as string;
+  const loginPage = await withHeaders(agent.get(interactionLocation), headers);
+  assert.equal(loginPage.status, 200);
+  return { interactionLocation, loginPage };
 }
 
-export async function runAuthorizationToConsent(
+export const submitLoginForm = (
   agent: any,
-  emailSender: FakeEmailSender,
-  state: string,
-  scope = "openid profile",
-) {
-  const { response, codeVerifier } = await authorizeThroughProfile(
+  interactionLocation: string,
+  csrf: string,
+  creds: { account?: string; password?: string } = {},
+  headers?: Record<string, string>,
+) =>
+  postForm(
     agent,
-    emailSender,
-    state,
-    scope,
+    `${interactionLocation}/login`,
+    {
+      csrf,
+      account: creds.account ?? TEST_LOGIN_ACCOUNT,
+      password: creds.password ?? TEST_LOGIN_PASSWORD,
+    },
+    headers,
   );
-  const consentPageHtml = await followToConsentPage(agent, response);
-  const consentCsrf = extractCsrf(consentPageHtml);
-  const consentAction = extractConsentAction(consentPageHtml);
-  return { consentAction, consentCsrf, codeVerifier };
+
+export async function attemptLogin(
+  agent: any,
+  options: {
+    state?: string;
+    headers?: Record<string, string>;
+    scope?: string;
+    account?: string;
+    password?: string;
+  } = {},
+): Promise<request.Response> {
+  const { interactionLocation, loginPage } = await openLoginInteraction(
+    agent,
+    options.state,
+    options.headers,
+    options.scope,
+  );
+  return submitLoginForm(
+    agent,
+    interactionLocation,
+    extractCsrf(loginPage.text),
+    options,
+    options.headers,
+  );
+}
+
+export async function sendEmailVerificationCode(
+  agent: any,
+  state: string,
+  email: string,
+  headers?: Record<string, string>,
+  scope = "openid profile email",
+  codeChallenge?: string,
+): Promise<{
+  interactionUid: string;
+  profileLocation: string;
+  sendCode: request.Response;
+}> {
+  const authorize = await withHeaders(agent.get("/auth"), headers).query(
+    authQuery({
+      scope,
+      state,
+      nonce: "nonce-login-1",
+      ...(codeChallenge ? { code_challenge: codeChallenge } : {}),
+    }),
+  );
+  assert.ok(authorize.status === 302 || authorize.status === 303);
+  const loc = authorize.headers["location"] as string;
+  assert.match(loc, /^\/interaction\//);
+  const loginPage = await withHeaders(agent.get(loc), headers);
+  assert.equal(loginPage.status, 200);
+  const login = await submitLoginForm(
+    agent,
+    loc,
+    extractCsrf(loginPage.text),
+    {},
+    headers,
+  );
+  assert.equal(login.status, 302);
+  const profileLocation = login.headers["location"] as string;
+  assert.match(profileLocation, /\/interaction\/.+\/profile/);
+  const profilePage = await withHeaders(agent.get(profileLocation), headers);
+  assert.equal(profilePage.status, 200);
+  const sendCode = await postForm(
+    agent,
+    profileLocation,
+    { csrf: extractCsrf(profilePage.text), action: "send_code", email },
+    headers,
+  );
+  return {
+    interactionUid: extractInteractionUid(loc),
+    profileLocation,
+    sendCode,
+  };
 }
 
 export async function startEmailVerification(
@@ -698,148 +695,133 @@ export async function startEmailVerification(
   assert.equal(sendCode.status, 200);
   const code = emailSender.latestCode(interactionUid, email);
   assert.equal(typeof code, "string");
-  return {
-    profileLocation,
-    interactionUid,
-    code: code as string,
-    sendCode,
-  };
+  return { profileLocation, interactionUid, code: code!, sendCode };
 }
 
-export async function sendEmailVerificationCode(
+export async function authorizeThroughProfile(
   agent: any,
+  emailSender: FakeEmailSender,
   state: string,
-  email: string,
-  headers?: Record<string, string>,
-): Promise<{
-  interactionUid: string;
-  profileLocation: string;
-  sendCode: request.Response;
-}> {
-  const { interactionLocation, loginPage } = await openLoginInteraction(
-    agent,
-    state,
-    headers,
-  );
-  const interactionUid = extractInteractionUid(interactionLocation);
-  const loginCsrf = extractCsrf(loginPage.text);
-  const login = await withHeaders(
-    agent.post(`${interactionLocation}/login`),
-    headers,
-  )
-    .type("form")
-    .send({
-      csrf: loginCsrf,
-      account: TEST_LOGIN_ACCOUNT,
-      password: TEST_LOGIN_PASSWORD,
-    });
-  assert.equal(login.status, 302);
-  assert.match(
-    login.headers["location"] as string,
-    /\/interaction\/.+\/profile/,
-  );
-  const profileLocation = login.headers["location"] as string;
-  const profilePage = await withHeaders(agent.get(profileLocation), headers);
-  assert.equal(profilePage.status, 200);
-  const profileCsrf = extractCsrf(profilePage.text);
-  const sendCode = await withHeaders(agent.post(profileLocation), headers)
-    .type("form")
-    .send({
-      csrf: profileCsrf,
-      action: "send_code",
-      email,
-    });
-  return {
-    interactionUid,
-    profileLocation,
-    sendCode,
-  };
-}
-
-export async function openLoginInteraction(
-  agent: any,
-  state = "login-state-1",
-  headers?: Record<string, string>,
-  scope = "openid profile email",
-): Promise<{
-  interactionLocation: string;
-  loginPage: request.Response;
-}> {
-  const authorize = await withHeaders(agent.get("/auth"), headers).query({
-    client_id: "demo-site",
-    redirect_uri: TEST_REDIRECT_URI,
-    response_type: "code",
-    scope,
-    prompt: "consent",
-    state,
-    nonce: "nonce-login-1",
-    code_challenge: sha256Base64Url(
-      "login-verifier-login-verifier-login-verifier",
-    ),
-    code_challenge_method: "S256",
+  scope = "openid profile",
+): Promise<{ response: request.Response; codeVerifier: string }> {
+  const codeVerifier = "manual-verifier-1234567890-manual-verifier-1234567890";
+  const challenge = sha256Base64Url(codeVerifier);
+  if (!scope.split(/\s+/).includes("email")) {
+    const authorize = await agent
+      .get("/auth")
+      .query(authQuery({ scope, state, code_challenge: challenge }));
+    assert.ok(authorize.status === 302 || authorize.status === 303);
+    const loc = authorize.headers["location"] as string;
+    const loginPage = await agent.get(loc);
+    assert.equal(loginPage.status, 200);
+    const response = await submitLoginForm(
+      agent,
+      loc,
+      extractCsrf(loginPage.text),
+    );
+    assert.ok(response.status === 302 || response.status === 303);
+    return { response, codeVerifier };
+  }
+  const { interactionUid, profileLocation, sendCode } =
+    await sendEmailVerificationCode(
+      agent,
+      state,
+      "demo@example.com",
+      undefined,
+      scope,
+      challenge,
+    );
+  assert.equal(sendCode.status, 200);
+  const code = emailSender.latestCode(interactionUid, "demo@example.com");
+  assert.equal(typeof code, "string");
+  const response = await postForm(agent, profileLocation, {
+    csrf: extractCsrf(sendCode.text),
+    action: "verify_code",
+    code,
   });
-  assert.ok(authorize.status === 302 || authorize.status === 303);
-  const interactionLocation = authorize.headers["location"] as string;
-  const loginPage = await withHeaders(agent.get(interactionLocation), headers);
-  assert.equal(loginPage.status, 200);
-  return {
-    interactionLocation,
-    loginPage,
-  };
+  return { response, codeVerifier };
 }
 
-export function assertAuthErrorRedirect(location: string) {
-  const redirect = new URL(location);
-  const hashParams = new URLSearchParams(
-    redirect.hash.startsWith("#") ? redirect.hash.slice(1) : "",
+export async function runAuthorizationFlow(
+  agent: any,
+  emailSender: FakeEmailSender,
+  state = "state-1",
+) {
+  const { response, codeVerifier } = await authorizeThroughProfile(
+    agent,
+    emailSender,
+    state,
+    ALL_SCOPES.join(" "),
   );
-  const code = redirect.searchParams.get("code") ?? hashParams.get("code");
-  const error = redirect.searchParams.get("error") ?? hashParams.get("error");
-  assert.equal(redirect.origin + redirect.pathname, TEST_REDIRECT_URI);
-  assert.equal(code, null);
-  assert.equal(typeof error, "string");
+  const callbackUrl = new URL(
+    await followToRedirectUriOrigin(agent, response, TEST_REDIRECT_URI),
+  );
+  assert.equal(callbackUrl.origin + callbackUrl.pathname, TEST_REDIRECT_URI);
+  assert.equal(callbackUrl.searchParams.get("state"), state);
+  const code = callbackUrl.searchParams.get("code");
+  assert.ok(code);
+  return { code, codeVerifier };
+}
+
+export async function runAuthorizationToConsent(
+  agent: any,
+  emailSender: FakeEmailSender,
+  state: string,
+  scope = "openid profile",
+) {
+  const { response, codeVerifier } = await authorizeThroughProfile(
+    agent,
+    emailSender,
+    state,
+    scope,
+  );
+  const html = await followToConsentPage(agent, response);
+  return {
+    consentAction: extractConsentAction(html),
+    consentCsrf: extractCsrf(html),
+    codeVerifier,
+  };
 }
 
 export async function assertAuthorizationRequestRejected(
   agent: any,
   query: Record<string, string>,
 ) {
-  const authorize = await agent.get("/auth").query(query);
-  if (authorize.status >= 300 && authorize.status < 400) {
-    const location = authorize.headers["location"] as string | undefined;
+  const res = await agent.get("/auth").query(query);
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers["location"] as string | undefined;
     assert.ok(location);
-    if (/^https?:\/\//.test(location)) {
-      assertAuthErrorRedirect(location);
+    if (!/^https?:\/\//.test(location)) {
+      assert.doesNotMatch(location, /^\/interaction\//);
       return;
     }
-    assert.doesNotMatch(location, /^\/interaction\//);
+    const redirect = new URL(location);
+    const hash = new URLSearchParams(redirect.hash.replace(/^#/, ""));
+    assert.equal(redirect.origin + redirect.pathname, TEST_REDIRECT_URI);
+    assert.equal(redirect.searchParams.get("code") ?? hash.get("code"), null);
+    assert.equal(
+      typeof (redirect.searchParams.get("error") ?? hash.get("error")),
+      "string",
+    );
     return;
   }
-  assert.ok(authorize.status >= 400);
+  assert.ok(res.status >= 400);
 }
 
 export {
   assert,
   createHmac,
   randomUUID,
-  mkdtempSync,
-  writeFileSync,
-  tmpdir,
-  join,
   request,
   Pool,
   ClientManagementService,
   ProjectAccessService,
   SYSTEM_PROJECT_ID,
-  createOidcApp,
   readConfig,
-  PolicyValues,
   createClientSecretDigest,
   decryptJson,
   encryptJson,
   verifyClientSecretDigest,
-  EmailSender,
-  SendVerificationCodeInput,
   computeSessionTtlSeconds,
   generateSigningKey,
   sha256Base64Url,

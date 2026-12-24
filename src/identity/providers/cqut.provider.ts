@@ -1,11 +1,8 @@
-import axios, { type AxiosRequestConfig } from "axios";
-import { Readable } from "node:stream";
 import {
   CasClient,
   CasError,
-  type Fetcher,
-  type HttpRequest,
-  type HttpResponse,
+  defaultFetcher,
+  type CasErrorKind,
 } from "@cqut-openproject/cas-sdk";
 import type {
   CampusVerifierProvider,
@@ -23,184 +20,92 @@ type CqutProviderOptions = {
   casServiceUrl: string;
 };
 
+const RETRYABLE_MSGS: Partial<Record<CasErrorKind, string>> = {
+  PROTOCOL_ERROR: "campus cas service ticket was not issued",
+  UPSTREAM_ERROR: "campus cas service is unavailable",
+  NETWORK_ERROR: "campus cas verification failed",
+  TIMEOUT: "campus cas verification failed",
+  ABORTED: "campus cas verification failed",
+  VALIDATION_FAILED: "campus cas verification failed",
+};
+
 export class CqutCampusVerifierProvider implements CampusVerifierProvider {
   readonly name = "cqut";
-
-  constructor(private readonly options: CqutProviderOptions) {}
+  constructor(private readonly opts: CqutProviderOptions) {}
 
   async verifyCredentials(
     input: VerifyCredentialsInput,
   ): Promise<VerificationIdentity> {
-    const abortController = new AbortController();
+    const abort = new AbortController();
     let timedOut = false;
-    const timeoutHandle = setTimeout(() => {
+    const timer = setTimeout(() => {
       timedOut = true;
-      abortController.abort(
-        new Error("campus verification exceeded total timeout"),
-      );
-    }, this.options.providerTotalTimeoutMs);
+      abort.abort(new Error("campus verification exceeded total timeout"));
+    }, this.opts.providerTotalTimeoutMs);
 
     try {
-      const normalizedAccount = input.account.trim().toLowerCase();
-      const client = axios.create({
-        signal: abortController.signal,
-        timeout: this.options.providerTimeoutMs,
-        validateStatus: () => true,
+      const cas = new CasClient({
+        uisBaseUrl: this.opts.uisBaseUrl,
+        applicationCode: this.opts.casApplicationCode,
+        fetcher: (req) => {
+          if (this.opts.providerTimeoutMs === 0) return defaultFetcher(req);
+          const perReq = AbortSignal.timeout(this.opts.providerTimeoutMs);
+          return defaultFetcher({
+            ...req,
+            signal: req.signal ? AbortSignal.any([req.signal, perReq]) : perReq,
+          });
+        },
       });
-
-      const fetcher: Fetcher = async (
-        req: HttpRequest,
-      ): Promise<HttpResponse> => {
-        try {
-          const config: AxiosRequestConfig = {
-            url: req.url,
-            method: req.method ?? "GET",
-            maxRedirects: 0,
-            validateStatus: () => true,
-            responseType: "stream",
-          };
-          if (req.headers !== undefined) {
-            config.headers = req.headers;
-          }
-          if (req.body !== undefined) {
-            config.data = req.body;
-          }
-          const res = await client.request(config);
-
-          const resUrl = String(
-            res.request?.res?.responseUrl ?? res.config.url ?? req.url,
-          );
-
-          return {
-            status: res.status,
-            headers: res.headers as Record<string, string | string[]>,
-            url: resUrl,
-            body: res.data
-              ? (Readable.toWeb(
-                  res.data as Readable,
-                ) as ReadableStream<Uint8Array>)
-              : null,
-          };
-        } catch (error: unknown) {
-          if (axios.isAxiosError(error)) {
-            if (timedOut) {
-              throw new RetryableProviderError(
-                "campus verification exceeded total timeout",
-              );
-            }
-            if (isRetryableAxiosNetworkError(error)) {
-              const target =
-                typeof error.config?.url === "string" && error.config.url.trim()
-                  ? error.config.url
-                  : "campus upstream";
-              const reason = error.code ? ` (${error.code})` : "";
-              throw new RetryableProviderError(
-                `campus upstream request timed out: ${target}${reason}`,
-              );
-            }
-          }
-          throw error;
-        }
-      };
-
-      const casClient = new CasClient({
-        uisBaseUrl: this.options.uisBaseUrl,
-        applicationCode: this.options.casApplicationCode,
-        fetcher,
-      });
-
-      // Login, obtain a ticket, and validate it within the SDK-owned session.
-      const loginResult = await casClient.login({
+      const res = await cas.login({
         account: input.account,
         password: input.password,
-        serviceUrl: this.options.casServiceUrl,
-        signal: abortController.signal,
+        serviceUrl: this.opts.casServiceUrl,
+        signal: abort.signal,
+        timeoutMs: this.opts.providerTotalTimeoutMs,
         validate: true,
       });
-
       try {
-        const casUser = loginResult.validation.user;
-
-        if (casUser !== normalizedAccount) {
+        const casUser = res.validation.user;
+        if (casUser !== input.account.trim().toLowerCase()) {
           throw new IdentityCoreError(
             "verification_failed",
             "campus identity does not match requested account",
           );
         }
-
         return {
           schoolUid: casUser,
           studentStatus: "active",
-          school: this.options.schoolCode,
+          school: this.opts.schoolCode,
           identityHash: `cqut:${casUser}`,
         };
       } finally {
-        loginResult.dispose();
+        res.dispose();
       }
     } catch (error) {
       if (
         error instanceof RetryableProviderError ||
         error instanceof IdentityCoreError
-      ) {
+      )
         throw error;
-      }
+      if (timedOut)
+        throw new RetryableProviderError(
+          "campus verification exceeded total timeout",
+        );
       if (error instanceof CasError) {
-        if (error.kind === "AUTH_FAILED") {
+        if (error.kind === "AUTH_FAILED")
           throw new IdentityCoreError(
             "verification_failed",
             "campus credentials rejected",
           );
-        }
-        if (error.kind === "PROTOCOL_ERROR") {
-          throw new RetryableProviderError(
-            "campus cas service ticket was not issued",
-          );
-        }
-        if (error.kind === "UPSTREAM_ERROR") {
-          throw new RetryableProviderError("campus cas service is unavailable");
-        }
-        if (
-          error.kind === "NETWORK_ERROR" ||
-          error.kind === "TIMEOUT" ||
-          error.kind === "ABORTED" ||
-          error.kind === "VALIDATION_FAILED"
-        ) {
-          throw new RetryableProviderError("campus cas verification failed");
-        }
+        if (RETRYABLE_MSGS[error.kind])
+          throw new RetryableProviderError(RETRYABLE_MSGS[error.kind]!);
       }
-      if (axios.isAxiosError(error)) {
-        if (timedOut) {
-          throw new RetryableProviderError(
-            "campus verification exceeded total timeout",
-          );
-        }
-        if (isRetryableAxiosNetworkError(error)) {
-          const target =
-            typeof error.config?.url === "string" && error.config.url.trim()
-              ? error.config.url
-              : "campus upstream";
-          const reason = error.code ? ` (${error.code})` : "";
-          throw new RetryableProviderError(
-            `campus upstream request timed out: ${target}${reason}`,
-          );
-        }
-      }
-      const message =
-        error instanceof Error ? error.message : "unknown upstream failure";
-      throw new IdentityCoreError("verification_failed", message);
+      throw new IdentityCoreError(
+        "verification_failed",
+        error instanceof Error ? error.message : "unknown upstream failure",
+      );
     } finally {
-      clearTimeout(timeoutHandle);
+      clearTimeout(timer);
     }
   }
-}
-
-function isRetryableAxiosNetworkError(error: unknown): boolean {
-  if (!axios.isAxiosError(error)) {
-    return false;
-  }
-  return (
-    error.code === "ERR_CANCELED" ||
-    error.code === "ECONNABORTED" ||
-    !error.response
-  );
 }

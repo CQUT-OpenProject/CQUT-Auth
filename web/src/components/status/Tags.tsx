@@ -1,67 +1,50 @@
 import React from "react";
 import { Tag } from "antd";
 import type {
-  Project,
   Client,
   ClientRevision,
   ClientSecret,
+  Project,
 } from "../../api/types";
+
+const CLIENT_STATUS = {
+  draft: ["warning", "草稿"],
+  active: ["success", "已启用"],
+  disabled: ["error", "已停用"],
+} as const;
+
+const PROPOSED_STATUS = {
+  draft: "配置草稿",
+  pending: "待审核",
+  approved: "已批准",
+  rejected: "已拒绝",
+} as const;
+
+const SECRET_STATUS = {
+  active: ["success", "使用中"],
+  retiring: ["warning", "宽限期"],
+  revoked: ["error", "已撤销"],
+} as const;
 
 export const ProjectStatusTag: React.FC<{ status: Project["status"] }> = ({
   status,
-}) => {
-  const color = status === "active" ? "success" : "default";
-  const text = status === "active" ? "活动中" : "已归档";
-  return <Tag color={color}>{text}</Tag>;
-};
+}) => (
+  <Tag color={status === "active" ? "success" : "default"}>
+    {status === "active" ? "活动中" : "已归档"}
+  </Tag>
+);
 
 export const ClientStatusTag: React.FC<{
   status: Client["lifecycleStatus"];
   proposedStatus?: ClientRevision["status"];
 }> = ({ status, proposedStatus }) => {
-  let color = "default";
-  let text = "";
-
-  switch (status) {
-    case "draft":
-      color = "warning";
-      text = "草稿";
-      break;
-    case "active":
-      color = "success";
-      text = "已启用";
-      break;
-    case "disabled":
-      color = "error";
-      text = "已停用";
-      break;
-  }
-
-  if (proposedStatus) {
-    let propText = "";
-    switch (proposedStatus) {
-      case "draft":
-        propText = "配置草稿";
-        break;
-      case "pending":
-        propText = "待审核";
-        color = "processing";
-        break;
-      case "approved":
-        propText = "已批准";
-        break;
-      case "rejected":
-        propText = "已拒绝";
-        break;
-    }
-    return (
-      <Tag color={color}>
-        {text} · {propText}
-      </Tag>
-    );
-  }
-
-  return <Tag color={color}>{text}</Tag>;
+  const [baseColor, text] = CLIENT_STATUS[status];
+  const color = proposedStatus === "pending" ? "processing" : baseColor;
+  return (
+    <Tag color={color}>
+      {proposedStatus ? `${text} · ${PROPOSED_STATUS[proposedStatus]}` : text}
+    </Tag>
+  );
 };
 
 export const SecretStatusTag: React.FC<{ secret: ClientSecret }> = ({
@@ -74,24 +57,6 @@ export const SecretStatusTag: React.FC<{ secret: ClientSecret }> = ({
   ) {
     return <Tag color="default">已过期</Tag>;
   }
-
-  let color = "default";
-  let text = "";
-
-  switch (secret.status) {
-    case "active":
-      color = "success";
-      text = "使用中";
-      break;
-    case "retiring":
-      color = "warning";
-      text = "宽限期";
-      break;
-    case "revoked":
-      color = "error";
-      text = "已撤销";
-      break;
-  }
-
+  const [color, text] = SECRET_STATUS[secret.status];
   return <Tag color={color}>{text}</Tag>;
 };

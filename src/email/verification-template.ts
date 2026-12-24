@@ -1,19 +1,7 @@
 import { escapeHtml } from "../utils.js";
 import type { SendVerificationCodeInput } from "./email-sender.js";
 
-export type RenderedVerificationEmail = {
-  subject: string;
-  text: string;
-  html: string;
-};
-
-/**
- * Single source of truth for the verification email body so every delivery
- * provider (Resend, SMTP, ...) sends an identical message.
- */
-export function renderVerificationEmail(
-  input: SendVerificationCodeInput,
-): RenderedVerificationEmail {
+export function renderVerificationEmail(input: SendVerificationCodeInput) {
   const ttlMinutes = Math.max(1, Math.ceil(input.expiresInSeconds / 60));
   return {
     subject: "CQUT Auth 邮箱验证码",

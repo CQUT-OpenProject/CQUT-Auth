@@ -12,8 +12,11 @@ export const getThemeConfig = (isDark: boolean): ThemeConfig => {
       colorInfo: isDark ? "#177ddc" : "#055088",
       colorTextBase: isDark ? "#e3e3e3" : "#0b1f33",
       colorBgLayout: isDark ? "#141414" : "#f0f2f5",
-      borderRadius: 6,
-      fontFamily: "system-ui, PingFang SC, Microsoft YaHei, sans-serif",
+      borderRadius: 8,
+      controlHeight: 36,
+      controlHeightLG: 44,
+      fontFamily:
+        "-apple-system, system-ui, PingFang SC, Microsoft YaHei, sans-serif",
     },
     components: {
       Layout: {
@@ -23,7 +26,7 @@ export const getThemeConfig = (isDark: boolean): ThemeConfig => {
       },
       Menu: {
         darkItemBg: "#0b1f33",
-        darkItemColor: "rgba(255, 255, 255, 0.65)",
+        darkItemColor: "rgba(255, 255, 255, 0.82)",
       },
     },
   };

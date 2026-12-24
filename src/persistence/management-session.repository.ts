@@ -1,33 +1,21 @@
 import type { Pool } from "pg";
-import type {
-  ManagementSessionRecord,
-  ManagementSessionRepository,
-} from "./contracts.js";
+import type { ManagementSessionRecord } from "./contracts.js";
+import { toIso } from "./pg-helpers.js";
 
-export class ManagementSessionRepositoryImpl implements ManagementSessionRepository {
+export class ManagementSessionRepositoryImpl {
   private readonly sessions = new Map<string, ManagementSessionRecord>();
 
   constructor(private readonly poolProvider: () => Pool | undefined) {}
 
-  async createManagementSession(
-    session: ManagementSessionRecord,
-  ): Promise<void> {
+  async createManagementSession(s: ManagementSessionRecord): Promise<void> {
     const pool = this.poolProvider();
     if (!pool) {
-      this.sessions.set(session.tokenHash, session);
+      this.sessions.set(s.tokenHash, s);
       return;
     }
     await pool.query(
-      `insert into management_sessions (
-        token_hash, subject_id, created_at, last_seen_at, expires_at
-      ) values ($1, $2, $3::timestamptz, $4::timestamptz, $5::timestamptz)`,
-      [
-        session.tokenHash,
-        session.subjectId,
-        session.createdAt,
-        session.lastSeenAt,
-        session.expiresAt,
-      ],
+      "insert into management_sessions (token_hash, subject_id, created_at, last_seen_at, expires_at) values ($1,$2,$3::timestamptz,$4::timestamptz,$5::timestamptz)",
+      [s.tokenHash, s.subjectId, s.createdAt, s.lastSeenAt, s.expiresAt],
     );
   }
 
@@ -35,24 +23,22 @@ export class ManagementSessionRepositoryImpl implements ManagementSessionReposit
     tokenHash: string,
   ): Promise<ManagementSessionRecord | null> {
     const pool = this.poolProvider();
-    if (!pool) {
-      return this.sessions.get(tokenHash) ?? null;
-    }
-    const result = await pool.query(
-      "select * from management_sessions where token_hash = $1 limit 1",
-      [tokenHash],
-    );
-    const row = result.rows[0];
-    if (!row) {
-      return null;
-    }
-    return {
-      tokenHash: row.token_hash,
-      subjectId: row.subject_id,
-      createdAt: row.created_at.toISOString(),
-      lastSeenAt: row.last_seen_at.toISOString(),
-      expiresAt: row.expires_at.toISOString(),
-    };
+    if (!pool) return this.sessions.get(tokenHash) ?? null;
+    const r = (
+      await pool.query(
+        "select * from management_sessions where token_hash = $1 limit 1",
+        [tokenHash],
+      )
+    ).rows[0];
+    return r
+      ? {
+          tokenHash: r.token_hash,
+          subjectId: r.subject_id,
+          createdAt: toIso(r.created_at),
+          lastSeenAt: toIso(r.last_seen_at),
+          expiresAt: toIso(r.expires_at),
+        }
+      : null;
   }
 
   async touchManagementSession(
@@ -61,10 +47,8 @@ export class ManagementSessionRepositoryImpl implements ManagementSessionReposit
   ): Promise<void> {
     const pool = this.poolProvider();
     if (!pool) {
-      const current = this.sessions.get(tokenHash);
-      if (current) {
-        this.sessions.set(tokenHash, { ...current, lastSeenAt });
-      }
+      const cur = this.sessions.get(tokenHash);
+      if (cur) this.sessions.set(tokenHash, { ...cur, lastSeenAt });
       return;
     }
     await pool.query(
@@ -87,11 +71,8 @@ export class ManagementSessionRepositoryImpl implements ManagementSessionReposit
   async deleteManagementSessionsBySubjectId(subjectId: string): Promise<void> {
     const pool = this.poolProvider();
     if (!pool) {
-      for (const [tokenHash, session] of this.sessions) {
-        if (session.subjectId === subjectId) {
-          this.sessions.delete(tokenHash);
-        }
-      }
+      for (const [k, s] of this.sessions)
+        if (s.subjectId === subjectId) this.sessions.delete(k);
       return;
     }
     await pool.query("delete from management_sessions where subject_id = $1", [
@@ -106,26 +87,20 @@ export class ManagementSessionRepositoryImpl implements ManagementSessionReposit
     const pool = this.poolProvider();
     if (!pool) {
       let deleted = 0;
-      for (const [tokenHash, session] of this.sessions) {
-        if (session.expiresAt <= now) {
-          this.sessions.delete(tokenHash);
-          deleted += 1;
-          if (deleted >= limit) break;
+      for (const [k, s] of this.sessions) {
+        if (s.expiresAt <= now) {
+          this.sessions.delete(k);
+          if (++deleted >= limit) break;
         }
       }
       return deleted;
     }
-    const result = await pool.query(
-      `with expired as (
-         select token_hash from management_sessions
-         where expires_at <= $1::timestamptz
-         order by expires_at, token_hash
-         limit $2 for update skip locked
-       )
-       delete from management_sessions s using expired
-       where s.token_hash = expired.token_hash`,
+    const res = await pool.query(
+      `with expired as (select token_hash from management_sessions where expires_at <= $1::timestamptz
+         order by expires_at, token_hash limit $2 for update skip locked)
+       delete from management_sessions s using expired where s.token_hash = expired.token_hash`,
       [now, limit],
     );
-    return result.rowCount ?? 0;
+    return res.rowCount ?? 0;
   }
 }

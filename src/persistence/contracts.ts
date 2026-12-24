@@ -1,13 +1,17 @@
-import type {
-  AuthenticatedPrincipal,
-  IdentityStore,
-  SubjectIdentityRecord,
-  SubjectProfileRecord,
-  SubjectRecord,
-} from "../identity/index.js";
+import type { AuthenticatedPrincipal } from "../identity/index.js";
 import type { OidcScope } from "../shared/oidc-contracts.js";
-import type { ProjectWriteAuthorization } from "../projects/project-access.js";
+import type { AppSettingsRepositoryImpl } from "./app-settings.repository.js";
+import type { IdentityRepositoryImpl } from "./identity.repository.js";
+import type { ManagementSessionRepositoryImpl } from "./management-session.repository.js";
+import type { OidcArtifactRepositoryImpl } from "./oidc-artifact.repository.js";
+import type { OidcClientRepositoryImpl } from "./oidc-client.repository.js";
+import type { PersistenceRuntimeImpl } from "./persistence.js";
+import type { ProjectRepositoryImpl } from "./project.repository.js";
+import type { SigningKeyRepositoryImpl } from "./signing-key.repository.js";
 
+type PublicOf<T> = { [K in keyof T]: T[K] };
+
+export const SYSTEM_PROJECT_ID = "system";
 export type ClientLifecycleStatus = "draft" | "active" | "disabled";
 export type ClientSecretStatus = "active" | "retiring" | "revoked";
 export type ClientRevisionStatus =
@@ -16,8 +20,6 @@ export type ClientRevisionStatus =
   | "approved"
   | "rejected"
   | "cancelled";
-
-export const SYSTEM_PROJECT_ID = "system";
 export type ProjectStatus = "active" | "archived";
 export type ProjectRole = "owner" | "maintainer" | "viewer";
 
@@ -31,7 +33,6 @@ export type ProjectRecord = {
   createdAt: string;
   updatedAt: string;
 };
-
 export type ProjectMemberRecord = {
   projectId: string;
   subjectId: string;
@@ -39,7 +40,6 @@ export type ProjectMemberRecord = {
   createdAt: string;
   updatedAt: string;
 };
-
 export type OidcClientRecord = {
   clientId: string;
   projectId: string;
@@ -56,7 +56,6 @@ export type OidcClientRecord = {
   updatedAt: string;
   version: number;
 };
-
 export type OidcClientSecretRecord = {
   secretId: string;
   clientId: string;
@@ -67,7 +66,6 @@ export type OidcClientSecretRecord = {
   revokedAt: string | null;
   version: number;
 };
-
 export type OidcClientRevisionRecord = {
   revisionId: number;
   clientId: string;
@@ -81,42 +79,39 @@ export type OidcClientRevisionRecord = {
   updatedAt: string;
   version: number;
 };
-
 export type ManagedOidcClientRecord = {
   client: OidcClientRecord;
   secrets: OidcClientSecretRecord[];
   activeRevision: OidcClientRevisionRecord | null;
   proposedRevision: OidcClientRevisionRecord | null;
 };
-
 export type RevisionMutationResult =
   | { status: "updated"; client: ManagedOidcClientRecord }
   | { status: "version_conflict" };
-
-export type ActiveOidcClientRecord = OidcClientRecord & {
-  activeRevisionId: number;
-  activeRevision: OidcClientRevisionRecord;
-  applicationType: "web";
-  tokenEndpointAuthMethod: "client_secret_basic" | "none";
-  redirectUris: string[];
-  postLogoutRedirectUris: string[];
-  grantTypes: string[];
-  responseTypes: string[];
-  scopeWhitelist: OidcScope[];
-  allowRefreshTokenForPublicClient: boolean;
-  clientSecretDigests: string[];
-};
-
+export type ActiveOidcClientRecord = OidcClientRecord &
+  Pick<
+    OidcClientRevisionRecord,
+    "redirectUris" | "postLogoutRedirectUris" | "scopeWhitelist"
+  > & {
+    activeRevisionId: number;
+    activeRevision: OidcClientRevisionRecord;
+    applicationType: "web";
+    tokenEndpointAuthMethod: "client_secret_basic" | "none";
+    grantTypes: string[];
+    responseTypes: string[];
+    allowRefreshTokenForPublicClient: boolean;
+    clientSecretDigests: string[];
+  };
 export type ClientSecurityMutationResult =
   | {
       status: "updated";
       client: ManagedOidcClientRecord;
       secret?: OidcClientSecretRecord;
     }
-  | { status: "version_conflict" }
-  | { status: "secret_limit_exceeded" }
-  | { status: "secret_rotation_cooldown"; retryAfterSeconds: number }
-  | { status: "secret_not_found" };
+  | {
+      status: "version_conflict" | "secret_limit_exceeded" | "secret_not_found";
+    }
+  | { status: "secret_rotation_cooldown"; retryAfterSeconds: number };
 
 export type OidcClientAuditAction =
   | "client.initialized"
@@ -166,7 +161,6 @@ export type OidcClientAuditRecord = {
   sourceIp?: string | undefined;
   createdAt: string;
 };
-
 export type ProjectAuditRecord = Omit<
   OidcClientAuditRecord,
   "clientId" | "action"
@@ -178,24 +172,22 @@ export type ProjectAuditRecord = Omit<
   previousRole?: ProjectRole;
   newRole?: ProjectRole;
 };
-
 export type ProjectMutationResult =
   | { status: "updated"; project: ProjectRecord }
-  | { status: "version_conflict" }
-  | { status: "last_owner_required" }
-  | { status: "member_not_found" }
-  | { status: "member_exists" }
-  | { status: "subject_not_found" };
+  | {
+      status:
+        | "version_conflict"
+        | "last_owner_required"
+        | "member_not_found"
+        | "member_exists"
+        | "subject_not_found";
+    };
 
 export type ClientProjectLimits = {
   maxNonDisabledClients: number;
   maxNonDisabledClientsPerSubject: number;
 };
-
-export type ProjectCreateLimits = {
-  maxActiveProjects: number;
-};
-
+export type ProjectCreateLimits = { maxActiveProjects: number };
 export type ManagementSessionRecord = {
   tokenHash: string;
   subjectId: string;
@@ -203,7 +195,6 @@ export type ManagementSessionRecord = {
   lastSeenAt: string;
   expiresAt: string;
 };
-
 export type PendingInteractionLogin = {
   principal: AuthenticatedPrincipal;
   authTime: number;
@@ -215,7 +206,6 @@ export type PendingInteractionLogin = {
     nextResendAt: number;
   };
 };
-
 export type InteractionEmailVerificationResult =
   | { status: "missing" | "stale" }
   | { status: "expired" | "locked"; email: string }
@@ -225,12 +215,7 @@ export type InteractionEmailVerificationResult =
       nextResendAt: number;
       attemptsRemaining: number;
     }
-  | {
-      status: "verified";
-      email: string;
-      pending: PendingInteractionLogin;
-    };
-
+  | { status: "verified"; email: string; pending: PendingInteractionLogin };
 export type OidcSigningKeyRecord = {
   kid: string;
   alg: string;
@@ -242,245 +227,17 @@ export type OidcSigningKeyRecord = {
   activatedAt?: string | undefined;
   retiredAt?: string | undefined;
 };
-
-export interface IdentityRepository extends IdentityStore {
-  findSubject(subjectId: string): Promise<SubjectRecord | null>;
-  findIdentity(
-    provider: string,
-    identityKey: string,
-  ): Promise<SubjectIdentityRecord | null>;
-  createSubjectWithIdentity(
-    subject: SubjectRecord,
-    identity: SubjectIdentityRecord,
-  ): Promise<SubjectIdentityRecord>;
-  updateIdentity(
-    provider: string,
-    identityKey: string,
-    patch: Pick<
-      SubjectIdentityRecord,
-      "schoolUid" | "currentStudentStatus" | "school" | "updatedAt"
-    >,
-  ): Promise<SubjectIdentityRecord>;
-  getProfile(subjectId: string): Promise<SubjectProfileRecord | null>;
-  upsertProfile(profile: SubjectProfileRecord): Promise<SubjectProfileRecord>;
-  findPrincipalBySubjectId(
-    subjectId: string,
-  ): Promise<AuthenticatedPrincipal | null>;
-}
-
-export interface OidcClientRepository {
-  upsertOidcClient(
-    client: ActiveOidcClientRecord,
-  ): Promise<ActiveOidcClientRecord>;
-  countOidcClients(): Promise<number>;
-  initializeOidcClientsIfEmpty(
-    clients: ActiveOidcClientRecord[],
-    audits: OidcClientAuditRecord[],
-  ): Promise<{ imported: boolean; count: number }>;
-  createOidcClient(
-    client: OidcClientRecord,
-    revision: OidcClientRevisionRecord,
-    secret: OidcClientSecretRecord | undefined,
-    audits: OidcClientAuditRecord[],
-    projectLimits: ClientProjectLimits | undefined,
-    authorization: ProjectWriteAuthorization,
-  ): Promise<ManagedOidcClientRecord | null>;
-  updateOidcClientMetadata(
-    clientId: string,
-    patch: Pick<
-      OidcClientRecord,
-      "displayName" | "description" | "requirePkce" | "updatedAt"
-    >,
-    expectedVersion: number,
-    audit: OidcClientAuditRecord,
-    authorization: ProjectWriteAuthorization,
-  ): Promise<ManagedOidcClientRecord | null>;
-  saveOidcClientRevision(
-    clientId: string,
-    revision: OidcClientRevisionRecord,
-    expectedRevisionId: number | null,
-    expectedRevisionVersion: number | null,
-    audits: OidcClientAuditRecord[],
-    projectLimits: ClientProjectLimits | undefined,
-    authorization: ProjectWriteAuthorization,
-  ): Promise<RevisionMutationResult>;
-  disableOidcClient(
-    clientId: string,
-    expectedVersion: number,
-    updatedAt: string,
-    audits: OidcClientAuditRecord[],
-    authorization: ProjectWriteAuthorization,
-  ): Promise<ManagedOidcClientRecord | null>;
-  rotateOidcClientSecret(
-    clientId: string,
-    secret: OidcClientSecretRecord,
-    expectedClientVersion: number,
-    gracePeriodSeconds: number,
-    minimumRotationIntervalSeconds: number,
-    audit: OidcClientAuditRecord,
-    authorization: ProjectWriteAuthorization,
-  ): Promise<ClientSecurityMutationResult>;
-  revokeOidcClientSecret(
-    clientId: string,
-    secretId: string,
-    expectedClientVersion: number,
-    expectedSecretVersion: number,
-    updatedAt: string,
-    audit: OidcClientAuditRecord,
-    authorization: ProjectWriteAuthorization,
-  ): Promise<ClientSecurityMutationResult>;
-  revokeOidcClientAuthorizations(
-    clientId: string,
-    expectedClientVersion: number,
-    updatedAt: string,
-    audit: OidcClientAuditRecord,
-    authorization: ProjectWriteAuthorization,
-  ): Promise<ManagedOidcClientRecord | null>;
-  findManagedOidcClient(
-    clientId: string,
-  ): Promise<ManagedOidcClientRecord | null>;
-  findOidcClient(clientId: string): Promise<ActiveOidcClientRecord | null>;
-  listActiveOidcClients(): Promise<ActiveOidcClientRecord[]>;
-  listActiveOidcClientRedirectUris(): Promise<string[]>;
-  listOidcClientsByProject(
-    projectId: string,
-  ): Promise<ManagedOidcClientRecord[]>;
-  listOidcClientAuditLogs(clientId?: string): Promise<OidcClientAuditRecord[]>;
-}
-
-export interface ProjectRepository {
-  ensureSystemProject(): Promise<ProjectRecord>;
-  createProject(
-    project: ProjectRecord,
-    owner: ProjectMemberRecord,
-    audit: ProjectAuditRecord,
-    limits?: ProjectCreateLimits,
-  ): Promise<ProjectRecord | null>;
-  findProject(projectId: string): Promise<ProjectRecord | null>;
-  findProjectRole(
-    projectId: string,
-    subjectId: string,
-  ): Promise<ProjectRole | null>;
-  listProjectsForSubject(
-    subjectId: string,
-    includeAll: boolean,
-  ): Promise<Array<{ project: ProjectRecord; role: ProjectRole | null }>>;
-  listProjectMembers(projectId: string): Promise<ProjectMemberRecord[]>;
-  updateProject(
-    projectId: string,
-    expectedVersion: number,
-    patch: Pick<ProjectRecord, "name" | "description" | "status" | "updatedAt">,
-    audit: ProjectAuditRecord,
-  ): Promise<ProjectMutationResult>;
-  addProjectMember(
-    member: ProjectMemberRecord,
-    expectedVersion: number,
-    audit: ProjectAuditRecord,
-  ): Promise<ProjectMutationResult>;
-  updateProjectMemberRole(
-    projectId: string,
-    subjectId: string,
-    role: ProjectRole,
-    expectedVersion: number,
-    updatedAt: string,
-    audit: ProjectAuditRecord,
-  ): Promise<ProjectMutationResult>;
-  removeProjectMember(
-    projectId: string,
-    subjectId: string,
-    expectedVersion: number,
-    updatedAt: string,
-    audit: ProjectAuditRecord,
-  ): Promise<ProjectMutationResult>;
-  transferProjectOwnership(
-    projectId: string,
-    fromSubjectId: string,
-    toSubjectId: string,
-    expectedVersion: number,
-    updatedAt: string,
-    audits: ProjectAuditRecord[],
-  ): Promise<ProjectMutationResult>;
-  listProjectAuditLogs(
-    projectId: string,
-    limit: number,
-    beforeId?: number,
-  ): Promise<ProjectAuditRecord[]>;
-}
-
-export interface ManagementSessionRepository {
-  createManagementSession(session: ManagementSessionRecord): Promise<void>;
-  findManagementSession(
-    tokenHash: string,
-  ): Promise<ManagementSessionRecord | null>;
-  touchManagementSession(tokenHash: string, lastSeenAt: string): Promise<void>;
-  deleteManagementSession(tokenHash: string): Promise<void>;
-  deleteManagementSessionsBySubjectId(subjectId: string): Promise<void>;
-  deleteExpiredManagementSessions(now: string, limit?: number): Promise<number>;
-}
-
-export interface OidcArtifactRepository {
-  upsertArtifact(
-    id: string,
-    kind: string,
-    payload: Record<string, unknown>,
-    expiresIn: number,
-    authorizationGeneration?: number,
-  ): Promise<void>;
-  findArtifact(id: string): Promise<Record<string, unknown> | undefined>;
-  destroyArtifact(id: string): Promise<void>;
-  consumeArtifact(id: string): Promise<void>;
-  findArtifactByUid(
-    uid: string,
-    kind?: string,
-  ): Promise<Record<string, unknown> | undefined>;
-  findArtifactByUserCode(
-    userCode: string,
-  ): Promise<Record<string, unknown> | undefined>;
-  revokeArtifactsByGrantId(grantId: string): Promise<void>;
-  revokeArtifactsByClientId(clientId: string): Promise<void>;
-  saveInteractionLogin(
-    uid: string,
-    value: PendingInteractionLogin,
-  ): Promise<void>;
-  getInteractionLogin(
-    uid: string,
-  ): Promise<PendingInteractionLogin | undefined>;
-  verifyInteractionEmailCode(
-    uid: string,
-    expectedCodeHash: string,
-    inputCodeHash: string,
-    now: number,
-    maxAttempts: number,
-  ): Promise<InteractionEmailVerificationResult>;
-  deleteInteractionLogin(uid: string): Promise<void>;
-  tryAcquireLoginGate(uid: string, ttlSeconds: number): Promise<boolean>;
-  releaseLoginGate(uid: string): Promise<void>;
-}
-
-export interface SigningKeyRepository {
-  encryptPrivateJwk(jwk: JsonWebKey): Promise<string>;
-  upsertSigningKey(key: OidcSigningKeyRecord): Promise<OidcSigningKeyRecord>;
-  listSigningKeys(
-    statuses?: Array<OidcSigningKeyRecord["status"]>,
-  ): Promise<OidcSigningKeyRecord[]>;
-  loadPrivateSigningJwks(
-    statuses?: Array<OidcSigningKeyRecord["status"]>,
-  ): Promise<Array<JsonWebKey & { kid: string; alg: string; use: string }>>;
-}
-
-export interface AppSettingRecord {
+export type AppSettingRecord = {
   key: string;
   valueCiphertext: string;
   version: number;
   createdAt: string;
   updatedAt: string;
-}
-
+};
 export type AppSettingAuditAction =
   | "runtime_policy.updated"
   | "runtime_policy.verified";
-
-export interface AppSettingAuditRecord {
+export type AppSettingAuditRecord = {
   id: number;
   settingKey: string;
   actorSubjectId: string | null;
@@ -493,36 +250,36 @@ export interface AppSettingAuditRecord {
   newVersion: number;
   sourceIp?: string | undefined;
   createdAt: string;
-}
-
+};
 export type AppSettingMutationResult =
   | { status: "updated"; record: AppSettingRecord }
   | { status: "version_conflict" };
+export type SaveAppSettingInput = {
+  key: string;
+  valueCiphertext: string;
+  expectedVersion: number;
+  updatedAt: string;
+  audit: Omit<
+    AppSettingAuditRecord,
+    "id" | "settingKey" | "previousVersion" | "newVersion"
+  >;
+};
 
-export interface AppSettingsRepository {
-  getAppSetting(key: string): Promise<AppSettingRecord | null>;
-  saveAppSetting(input: {
-    key: string;
-    valueCiphertext: string;
-    expectedVersion: number;
-    updatedAt: string;
-    audit: Omit<
-      AppSettingAuditRecord,
-      "id" | "settingKey" | "previousVersion" | "newVersion"
-    >;
-  }): Promise<AppSettingMutationResult>;
-  listAppSettingAuditLogs(
-    key: string,
-    limit: number,
-  ): Promise<AppSettingAuditRecord[]>;
-}
-
-export interface PersistenceRuntime {
-  init(): Promise<void>;
-  close(): Promise<void>;
-  hasDatabase(): boolean;
-  checkReadiness(): Promise<boolean>;
-}
+export type IdentityRepository = PublicOf<IdentityRepositoryImpl>;
+export type OidcClientRepository = PublicOf<OidcClientRepositoryImpl>;
+export type ProjectRepository = Omit<
+  PublicOf<ProjectRepositoryImpl>,
+  "withMemoryProjectWrite"
+>;
+export type ManagementSessionRepository =
+  PublicOf<ManagementSessionRepositoryImpl>;
+export type OidcArtifactRepository = PublicOf<OidcArtifactRepositoryImpl>;
+export type SigningKeyRepository = PublicOf<SigningKeyRepositoryImpl>;
+export type AppSettingsRepository = PublicOf<AppSettingsRepositoryImpl>;
+export type PersistenceRuntime = Pick<
+  PublicOf<PersistenceRuntimeImpl>,
+  "init" | "close" | "hasDatabase" | "checkReadiness"
+>;
 
 export const revocableClientArtifactKinds = [
   "AuthorizationCode",
@@ -531,17 +288,5 @@ export const revocableClientArtifactKinds = [
   "Grant",
 ] as const;
 
-export function buildArtifactCleanupSql(limit: string | number): string {
-  return `
-with doomed as (
-  select id
-  from oidc_artifacts
-  where expires_at is not null and expires_at <= now()
-  order by expires_at asc
-  limit ${limit}
-)
-delete from oidc_artifacts as oa
-using doomed
-where oa.id = doomed.id
-`.trim();
-}
+export const buildArtifactCleanupSql = (limit: string | number) =>
+  `with doomed as ( select id from oidc_artifacts where expires_at is not null and expires_at <= now() order by expires_at asc limit ${limit} ) delete from oidc_artifacts as oa using doomed where oa.id = doomed.id`;

@@ -1,33 +1,35 @@
 import React, { useState } from "react";
+import { Outlet, useLocation, useNavigate } from "react-router";
+import { useGetIdentity, useLogout } from "@refinedev/core";
 import {
+  Badge,
+  Breadcrumb,
+  Button,
+  Drawer,
   Layout,
   Menu,
   Select,
-  Button,
   Space,
-  Drawer,
-  Typography,
-  Breadcrumb,
   theme,
-  Badge,
+  Typography,
 } from "antd";
 import {
-  MenuUnfoldOutlined,
-  MenuFoldOutlined,
-  ProjectOutlined,
-  TeamOutlined,
-  DesktopOutlined,
   AuditOutlined,
-  SettingOutlined,
+  DesktopOutlined,
   LogoutOutlined,
-  SunOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
   MoonOutlined,
+  ProjectOutlined,
+  SettingOutlined,
+  SunOutlined,
+  TeamOutlined,
 } from "@ant-design/icons";
 import { useProject } from "../../contexts/project-context";
-import { useNavigate, useLocation, Outlet } from "react-router";
-import { useGetIdentity, useLogout } from "@refinedev/core";
 import { useThemeMode } from "../../contexts/theme-context";
 import { useBreakpoint } from "../../hooks/useBreakpoint";
+import { projectPath } from "../../api/client";
+import type { User } from "../../api/types";
 import logoMonoLight from "../../assets/logo-mono-light.svg";
 import logoColor from "../../assets/logo-color.svg";
 import packageJson from "../../../../package.json";
@@ -39,177 +41,139 @@ export const DashboardLayout: React.FC = () => {
   const { projects, activeProject, selectProject } = useProject();
   const navigate = useNavigate();
   const location = useLocation();
-  const { data: identity } = useGetIdentity<any>();
+  const { data: identity } = useGetIdentity<User>();
   const { mutate: logout } = useLogout();
   const { themeMode, toggleTheme } = useThemeMode();
   const { token } = theme.useToken();
   const { isMobile, isDesktop } = useBreakpoint();
-  const usesDrawerNavigation = !isDesktop;
+  const usesDrawer = !isDesktop;
 
   const [collapsed, setCollapsed] = useState(false);
-  const [mobileDrawerVisible, setMobileDrawerVisible] = useState(false);
-  const visibleProjects = projects.filter(
-    (project) => project.projectId !== "system",
-  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const visibleProjects = projects.filter((p) => p.projectId !== "system");
+  const isSystem = activeProject?.projectId === "system";
+  const go = (path: string) => () => void navigate(path);
 
-  const handleProjectSelect = (value: string) => {
-    selectProject(value);
-    void navigate(`/projects/${encodeURIComponent(value)}/overview`);
-    setMobileDrawerVisible(false);
-  };
+  const mapNav = (
+    entries: Array<[string, React.ComponentType, string, string]>,
+  ) =>
+    entries.map(([key, Icon, label, path]) => ({
+      key,
+      icon: <Icon />,
+      label,
+      onClick: go(path),
+    }));
 
-  const getBreadcrumbs = () => {
-    const paths = location.pathname.split("/").filter(Boolean);
-    const breadcrumbItems = [
-      {
-        title: "管理台",
-        key: "manage",
-        onClick: () => void navigate("/projects"),
-      },
-    ];
-
-    if (paths.includes("projects")) {
-      breadcrumbItems.push({
-        title: "我的项目",
-        key: "projects",
-        onClick: () => void navigate("/projects"),
-      });
-      if (activeProject) {
-        const isSystemProject = activeProject.projectId === "system";
-        breadcrumbItems.push({
-          title: isSystemProject ? "系统客户端" : activeProject.name,
-          key: activeProject.projectId,
-          onClick: () =>
-            void navigate(
-              isSystemProject
-                ? "/projects/system/clients"
-                : `/projects/${encodeURIComponent(activeProject.projectId)}/overview`,
-            ),
-        });
-      }
+  const paths = location.pathname.split("/").filter(Boolean);
+  const crumbList: Array<[string, string]> = [["管理台", "/projects"]];
+  if (paths.includes("projects")) {
+    crumbList.push(["我的项目", "/projects"]);
+    if (activeProject) {
+      crumbList.push([
+        isSystem ? "系统客户端" : activeProject.name,
+        isSystem
+          ? "/projects/system/clients"
+          : projectPath(activeProject.projectId, "/overview"),
+      ]);
     }
+  }
+  if (paths.includes("admin"))
+    crumbList.push(["管理员面板", "/admin/settings/system"]);
 
-    if (paths.includes("admin")) {
-      breadcrumbItems.push({
-        title: "管理员面板",
-        key: "admin",
-        onClick: () => void navigate("/admin/settings/system"),
-      });
-    }
-
-    return breadcrumbItems;
-  };
-
-  const getMenuItems = () => {
-    const items: any[] = [
-      {
-        key: "projects-list",
-        icon: <ProjectOutlined />,
-        label: "我的项目",
-        onClick: () => void navigate("/projects"),
-      },
-    ];
-
-    const isSystemProject = activeProject?.projectId === "system";
-    items.push({
-      key: "project-group",
-      label: `当前项目【${isSystemProject ? "系统客户端" : (activeProject?.name ?? "未选择")}】`,
-      type: "group",
-      children: isSystemProject
+  const projectEntries: Array<[string, React.ComponentType, string, string]> =
+    isSystem
+      ? [
+          [
+            "current-system-overview",
+            DesktopOutlined,
+            "项目概览",
+            "/projects/system/overview",
+          ],
+          [
+            "current-system-audit",
+            AuditOutlined,
+            "审计日志",
+            "/projects/system/audit",
+          ],
+        ]
+      : activeProject
         ? [
-            {
-              key: "current-system-overview",
-              icon: <DesktopOutlined />,
-              label: "项目概览",
-              onClick: () => void navigate("/projects/system/overview"),
-            },
-            {
-              key: "current-system-audit",
-              icon: <AuditOutlined />,
-              label: "审计日志",
-              onClick: () => void navigate("/projects/system/audit"),
-            },
+            [
+              "overview",
+              DesktopOutlined,
+              "项目概览",
+              projectPath(activeProject.projectId, "/overview"),
+            ],
+            [
+              "clients",
+              DesktopOutlined,
+              "OIDC 客户端",
+              projectPath(activeProject.projectId, "/clients"),
+            ],
+            [
+              "members",
+              TeamOutlined,
+              "成员管理",
+              projectPath(activeProject.projectId, "/members"),
+            ],
+            [
+              "audit",
+              AuditOutlined,
+              "审计日志",
+              projectPath(activeProject.projectId, "/audit"),
+            ],
           ]
-        : activeProject
-          ? [
-              {
-                key: "overview",
-                icon: <DesktopOutlined />,
-                label: "项目概览",
-                onClick: () =>
-                  void navigate(
-                    `/projects/${encodeURIComponent(activeProject.projectId)}/overview`,
-                  ),
-              },
-              {
-                key: "clients",
-                icon: <DesktopOutlined />,
-                label: "OIDC 客户端",
-                onClick: () =>
-                  void navigate(
-                    `/projects/${encodeURIComponent(activeProject.projectId)}/clients`,
-                  ),
-              },
-              {
-                key: "members",
-                icon: <TeamOutlined />,
-                label: "成员管理",
-                onClick: () =>
-                  void navigate(
-                    `/projects/${encodeURIComponent(activeProject.projectId)}/members`,
-                  ),
-              },
-              {
-                key: "audit",
-                icon: <AuditOutlined />,
-                label: "审计日志",
-                onClick: () =>
-                  void navigate(
-                    `/projects/${encodeURIComponent(activeProject.projectId)}/audit`,
-                  ),
-              },
-            ]
-          : [],
-    });
+        : [];
 
-    if (identity?.isAdmin) {
-      items.push({
-        key: "admin-group",
-        label: "系统管理员",
-        type: "group",
-        children: [
+  const menuItems: any[] = [
+    ...mapNav([["projects-list", ProjectOutlined, "我的项目", "/projects"]]),
+    {
+      key: "project-group",
+      label: `当前项目【${isSystem ? "系统客户端" : (activeProject?.name ?? "未选择")}】`,
+      type: "group",
+      children: mapNav(projectEntries),
+    },
+    ...(identity?.isAdmin
+      ? [
           {
-            key: "system-clients",
-            icon: <DesktopOutlined />,
-            label: "系统客户端",
-            onClick: () => {
-              selectProject("system");
-              void navigate("/projects/system/clients");
-            },
+            key: "admin-group",
+            label: "系统管理员",
+            type: "group",
+            children: [
+              {
+                key: "system-clients",
+                icon: <DesktopOutlined />,
+                label: "系统客户端",
+                onClick: () => {
+                  selectProject("system");
+                  void navigate("/projects/system/clients");
+                },
+              },
+              ...mapNav([
+                [
+                  "system-settings",
+                  SettingOutlined,
+                  "系统设置",
+                  "/admin/settings/system",
+                ],
+              ]),
+            ],
           },
-          {
-            key: "system-settings",
-            icon: <SettingOutlined />,
-            label: "系统设置",
-            onClick: () => void navigate("/admin/settings/system"),
-          },
-        ],
-      });
-    }
-
-    return items;
-  };
+        ]
+      : []),
+  ];
 
   const menuElement = (
     <Menu
       theme="dark"
       mode="inline"
       selectedKeys={[location.pathname]}
-      items={getMenuItems()}
+      items={menuItems}
       style={{ borderRight: 0, flex: 1, minHeight: 0, overflowY: "auto" }}
-      onClick={() => setMobileDrawerVisible(false)}
+      onClick={() => setDrawerOpen(false)}
     />
   );
+
   const versionElement = (
     <div
       aria-label="应用版本"
@@ -235,7 +199,6 @@ export const DashboardLayout: React.FC = () => {
       <a className="skip-link" href="#dashboard-main-content">
         跳到主要内容
       </a>
-      {/* Desktop Sider */}
       <Sider
         className="dashboard-sidebar"
         breakpoint="lg"
@@ -249,7 +212,7 @@ export const DashboardLayout: React.FC = () => {
           position: "sticky",
           top: 0,
           left: 0,
-          display: usesDrawerNavigation ? "none" : "flex",
+          display: usesDrawer ? "none" : "flex",
           flexDirection: "column",
         }}
       >
@@ -276,7 +239,7 @@ export const DashboardLayout: React.FC = () => {
           className="dashboard-header"
           style={{
             background: token.colorBgContainer,
-            padding: isMobile ? "0 12px" : "0 24px",
+            padding: "0 24px",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -285,28 +248,22 @@ export const DashboardLayout: React.FC = () => {
         >
           <Space
             className="dashboard-header-main"
-            size={isMobile ? "small" : "middle"}
+            size={isMobile ? "small" : "medium"}
           >
             <Button
               type="text"
               icon={
-                usesDrawerNavigation ? (
-                  <MenuUnfoldOutlined />
-                ) : collapsed ? (
+                usesDrawer || collapsed ? (
                   <MenuUnfoldOutlined />
                 ) : (
                   <MenuFoldOutlined />
                 )
               }
-              onClick={() => {
-                if (usesDrawerNavigation) {
-                  setMobileDrawerVisible(true);
-                } else {
-                  setCollapsed(!collapsed);
-                }
-              }}
+              onClick={() =>
+                usesDrawer ? setDrawerOpen(true) : setCollapsed(!collapsed)
+              }
               aria-label={
-                usesDrawerNavigation
+                usesDrawer
                   ? "打开导航菜单"
                   : collapsed
                     ? "展开侧边栏"
@@ -315,27 +272,26 @@ export const DashboardLayout: React.FC = () => {
             />
             {!isMobile && visibleProjects.length > 0 && (
               <Select
-                value={
-                  activeProject?.projectId === "system"
-                    ? undefined
-                    : activeProject?.projectId
-                }
-                onChange={handleProjectSelect}
-                style={{ width: isMobile ? 140 : 200 }}
+                value={isSystem ? undefined : activeProject?.projectId}
+                onChange={(value) => {
+                  selectProject(value);
+                  void navigate(projectPath(value, "/overview"));
+                  setDrawerOpen(false);
+                }}
+                style={{ width: 200 }}
+                aria-label="切换项目"
                 placeholder="切换项目"
-              >
-                {visibleProjects.map((p) => (
-                  <Select.Option key={p.projectId} value={p.projectId}>
-                    {p.name}
-                  </Select.Option>
-                ))}
-              </Select>
+                options={visibleProjects.map(({ projectId, name }) => ({
+                  value: projectId,
+                  label: name,
+                }))}
+              />
             )}
           </Space>
 
           <Space
             className="dashboard-header-actions"
-            size={isMobile ? 4 : "middle"}
+            size={isMobile ? 4 : "medium"}
           >
             {identity && !isMobile && (
               <Space size={8}>
@@ -380,14 +336,13 @@ export const DashboardLayout: React.FC = () => {
           </Space>
         </Header>
 
-        {/* Mobile Drawer */}
         <Drawer
           title={
             <img src={logoColor} alt="CQUT-Auth" width={128} height={32} />
           }
           placement="left"
-          onClose={() => setMobileDrawerVisible(false)}
-          open={usesDrawerNavigation && mobileDrawerVisible}
+          onClose={() => setDrawerOpen(false)}
+          open={usesDrawer && drawerOpen}
           styles={{
             body: {
               padding: 0,
@@ -396,7 +351,7 @@ export const DashboardLayout: React.FC = () => {
               flexDirection: "column",
             },
           }}
-          width="min(320px, calc(100vw - 24px))"
+          size="min(320px, calc(100vw - 24px))"
         >
           {menuElement}
           {versionElement}
@@ -418,21 +373,21 @@ export const DashboardLayout: React.FC = () => {
             id="dashboard-main-content"
             tabIndex={-1}
             className="dashboard-content dashboard-main-content"
-            style={{ margin: isMobile ? "16px 12px 0" : "24px 24px 0" }}
+            style={{ margin: "24px 24px 0" }}
           >
             <div
               className="dashboard-breadcrumb"
               style={{ marginBottom: isMobile ? "12px" : "16px" }}
             >
               <Breadcrumb
-                items={getBreadcrumbs().map((b) => ({
+                items={crumbList.map(([title, path]) => ({
                   title: (
                     <Button
                       type="link"
-                      onClick={b.onClick}
+                      onClick={go(path)}
                       style={{ height: "auto", padding: 0 }}
                     >
-                      {b.title}
+                      {title}
                     </Button>
                   ),
                 }))}

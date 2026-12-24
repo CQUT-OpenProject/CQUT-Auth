@@ -1,23 +1,21 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
-import {
-  IdentityCoreError,
-  RetryableProviderError,
-} from "../identity/errors.js";
-import { hasSafeCredentialLengths } from "../identity/types.js";
-import express, { type Request, type Response } from "express";
+import express, {
+  type NextFunction,
+  type Request,
+  type Response,
+} from "express";
 import type { StaticConfig } from "../config.js";
-import {
-  RateLimitUnavailableError,
-  consumeRateLimitChecks,
-  loginRateLimitKeys,
-  type RateLimitDecision,
-  type RateLimitService,
-} from "../persistence/rate-limit.service.js";
+import type { OidcInteractionPort, OidcRuntime } from "../oidc/provider.js";
+import { renderBrandedPage as renderPage } from "../pages/branded-page.js";
 import type { PendingInteractionLogin } from "../persistence/contracts.js";
 import type { PersistenceModules } from "../persistence/persistence.js";
-import type { OidcInteractionPort, OidcRuntime } from "../oidc/provider.js";
+import {
+  consumeRateLimitChecks,
+  RateLimitUnavailableError,
+  resetRateLimitKeys,
+  type RateLimitService,
+} from "../persistence/rate-limit.service.js";
 import { resolveTrustedExpressRequestIp } from "../request-ip.js";
-import { renderBrandedPage } from "../pages/branded-page.js";
 import {
   base64Url,
   escapeHtml,
@@ -27,665 +25,12 @@ import {
   sha256,
   sha256Base64Url,
 } from "../utils.js";
-
-function setNoStore(response: Response) {
-  response.setHeader("Cache-Control", "no-store");
-}
+import { executeInteractiveLogin } from "./management-login.js";
+import { routeParam } from "./management-shared.js";
 
 type CsrfFlow = "login" | "profile" | "consent";
 export const CSRF_NONCE_COOKIE_NAME = "op_csrf_nonce";
-
 const LOGIN_GATE_TTL_SECONDS = 30;
-
-type CsrfTokenPayload = {
-  uid: string;
-  flow: CsrfFlow;
-  iat: number;
-  exp: number;
-  nonce_hash: string;
-};
-
-function setCsrfNonceCookie(
-  response: Response,
-  config: StaticConfig,
-  nonce: string,
-) {
-  response.cookie(CSRF_NONCE_COOKIE_NAME, nonce, {
-    httpOnly: true,
-    secure: config.cookieSecure,
-    sameSite: "lax",
-    path: "/",
-  });
-}
-
-function secureStringEqual(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left, "utf8");
-  const rightBuffer = Buffer.from(right, "utf8");
-  if (leftBuffer.length !== rightBuffer.length) {
-    return false;
-  }
-  return timingSafeEqual(leftBuffer, rightBuffer);
-}
-
-function signCsrfPayload(payloadBase64Url: string, secret: string): string {
-  return base64Url(
-    createHmac("sha256", secret).update(payloadBase64Url).digest(),
-  );
-}
-
-function issueCsrfToken(
-  response: Response,
-  config: StaticConfig,
-  uid: string,
-  flow: CsrfFlow,
-): string {
-  const nonce = randomId("csrfn");
-  setCsrfNonceCookie(response, config, nonce);
-  const issuedAt = Math.floor(Date.now() / 1000);
-  const payload: CsrfTokenPayload = {
-    uid,
-    flow,
-    iat: issuedAt,
-    exp: issuedAt + config.csrfTokenTtlSeconds,
-    nonce_hash: sha256Base64Url(nonce),
-  };
-  const payloadBase64Url = base64Url(
-    Buffer.from(JSON.stringify(payload), "utf8"),
-  );
-  const signature = signCsrfPayload(payloadBase64Url, config.csrfSigningSecret);
-  return `${payloadBase64Url}.${signature}`;
-}
-
-function parseAndValidateCsrfPayload(
-  token: string,
-  secret: string,
-): CsrfTokenPayload | null {
-  const segments = token.split(".");
-  if (segments.length !== 2) {
-    return null;
-  }
-  const [payloadBase64Url, signature] = segments;
-  if (!payloadBase64Url || !signature) {
-    return null;
-  }
-  const expectedSignature = signCsrfPayload(payloadBase64Url, secret);
-  if (!secureStringEqual(signature, expectedSignature)) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(payloadBase64Url, "base64url").toString("utf8"),
-    ) as Partial<CsrfTokenPayload>;
-    if (
-      typeof parsed.uid !== "string" ||
-      (parsed.flow !== "login" &&
-        parsed.flow !== "profile" &&
-        parsed.flow !== "consent") ||
-      typeof parsed.iat !== "number" ||
-      typeof parsed.exp !== "number" ||
-      typeof parsed.nonce_hash !== "string"
-    ) {
-      return null;
-    }
-    return parsed as CsrfTokenPayload;
-  } catch {
-    return null;
-  }
-}
-
-function validateCsrf(
-  request: Request,
-  config: StaticConfig,
-  expected: { uid: string; flow: CsrfFlow; token: string | undefined },
-): boolean {
-  if (!expected.token) {
-    return false;
-  }
-  const payload = parseAndValidateCsrfPayload(
-    expected.token,
-    config.csrfSigningSecret,
-  );
-  if (!payload) {
-    return false;
-  }
-  const now = Math.floor(Date.now() / 1000);
-  if (payload.exp < now || payload.iat > now + 5) {
-    return false;
-  }
-  if (payload.uid !== expected.uid || payload.flow !== expected.flow) {
-    return false;
-  }
-  const cookies = parseCookies(request.headers.cookie);
-  const nonce = cookies[CSRF_NONCE_COOKIE_NAME];
-  if (!nonce) {
-    return false;
-  }
-  return secureStringEqual(payload.nonce_hash, sha256Base64Url(nonce));
-}
-
-function getScriptNonce(response: Response) {
-  const nonce = response.locals["cspScriptNonce"];
-  return typeof nonce === "string" ? nonce : "";
-}
-
-function renderInteractionPageStyles(): string {
-  return `
-        :root {
-          color-scheme: light dark;
-          --ink: #0b1f33;
-          --ink-soft: #526577;
-          --paper: #f7fafc;
-          --card: #ffffff;
-          --line: #d7e2ea;
-          --line-strong: #92a8b8;
-          --brand-2: #055088;
-          --accent: #6adfa3;
-          --danger: #a43e2e;
-          --danger-bg: #faeee9;
-          --ok: #1e7a53;
-          --ok-bg: #eaf5ec;
-          --info: #0b4a72;
-          --info-bg: #ecf3f2;
-          --sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-        }
-        * { box-sizing: border-box; }
-        html { min-width: 320px; }
-        body {
-          font-family: var(--sans);
-          margin: 0;
-          padding: 0;
-          min-height: 100vh;
-          min-height: 100dvh;
-          display: flex;
-          flex-direction: column;
-          align-items: stretch;
-          justify-content: flex-start;
-          color: var(--ink);
-          background: var(--paper);
-          overflow-x: hidden;
-        }
-        .page-header {
-          padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) 24px max(24px, env(safe-area-inset-left));
-        }
-        .brand-logo {
-          display: block;
-          width: min(256px, 100%);
-          height: auto;
-        }
-        .brand-logo-dark { display: none; }
-        .page-shell {
-          flex: 1;
-          display: grid;
-          place-items: center;
-          padding: 32px max(16px, env(safe-area-inset-right)) max(64px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-        }
-        .container {
-          width: 100%;
-          max-width: 400px;
-          padding: 32px;
-          background: var(--card);
-          border: 1px solid var(--line);
-          border-radius: 12px;
-        }
-        h1 {
-          margin: 0 0 8px;
-          font-family: var(--sans);
-          font-size: 1.75rem;
-          font-weight: 800;
-          line-height: 1.25;
-          letter-spacing: 0;
-          text-align: left;
-          color: var(--ink);
-        }
-        .hint {
-          margin: 0 0 24px;
-          color: var(--ink-soft);
-          font-size: 0.9375rem;
-          line-height: 1.65;
-          text-align: left;
-        }
-        .independence-note {
-          margin: 24px 0 0;
-          padding-top: 16px;
-          border-top: 1px solid var(--line);
-          color: var(--ink-soft);
-          font-size: 0.8125rem;
-          line-height: 1.65;
-        }
-        form {
-          display: grid;
-          gap: 16px;
-        }
-        form + form { margin-top: 16px; }
-        .field { display: grid; gap: 8px; }
-        .password-control { position: relative; }
-        label {
-          color: var(--ink);
-          font-size: 0.875rem;
-          font-weight: 600;
-        }
-        input {
-          width: 100%;
-          min-height: 44px;
-          padding: 8px 12px;
-          font-size: 1rem;
-          font-family: var(--sans);
-          color: var(--ink);
-          background: var(--card);
-          border: 1px solid var(--line-strong);
-          border-radius: 8px;
-          outline: none;
-          transition: border-color 150ms ease;
-          touch-action: manipulation;
-        }
-        .password-control input { padding-right: 44px; }
-        input::placeholder { color: #8aa2b6; }
-        input[readonly] {
-          background-color: var(--paper);
-          color: var(--ink-soft);
-          cursor: not-allowed;
-        }
-        button {
-          min-height: 44px;
-          padding: 8px 16px;
-          font-size: 0.98rem;
-          font-weight: 600;
-          font-family: var(--sans);
-          background: #055088;
-          border: 1px solid #055088;
-          color: #ffffff;
-          border-radius: 8px;
-          cursor: pointer;
-          letter-spacing: 0;
-          transition: background-color 150ms ease, border-color 150ms ease, transform 100ms ease;
-          touch-action: manipulation;
-        }
-        input:focus, input:focus-visible, button:focus-visible {
-          background: var(--card);
-          outline: 3px solid var(--accent);
-          outline-offset: 2px;
-          box-shadow: none;
-        }
-        button:hover {
-          background: #073f6a;
-          border-color: #073f6a;
-          box-shadow: none;
-        }
-        button:active { transform: translateY(1px); }
-        button[disabled] {
-          cursor: wait;
-          opacity: 0.6;
-          pointer-events: none;
-        }
-        .secondary {
-          background-color: transparent;
-          border: 1px solid var(--line-strong);
-          color: var(--ink-soft);
-        }
-        .secondary:hover {
-          background-color: rgba(11, 31, 51, 0.05);
-          border-color: var(--ink-soft);
-          box-shadow: none;
-        }
-        .error, .success, .pending {
-          padding: 12px;
-          border-radius: 6px;
-          font-size: 0.88rem;
-          line-height: 1.65;
-          margin: 0 0 1rem;
-        }
-        form .error, form .success, form .pending { margin-bottom: 0; }
-        .error {
-          color: var(--danger);
-          background-color: var(--danger-bg);
-          border: 1px solid currentColor;
-          border-left-width: 3px;
-        }
-        .success {
-          color: var(--ok);
-          background-color: var(--ok-bg);
-          border: 1px solid currentColor;
-          border-left-width: 3px;
-        }
-        .pending {
-          display: none;
-          color: var(--info);
-          background-color: var(--info-bg);
-          border: 1px solid currentColor;
-          border-left-width: 3px;
-        }
-        .pending strong {
-          display: block;
-          margin-bottom: 0.2rem;
-          font-weight: 600;
-        }
-        .login-form[data-submitting="true"] .pending { display: block; }
-        .button-loading { display: none; }
-        .login-form[data-submitting="true"] .button-label { display: none; }
-        .login-form[data-submitting="true"] .button-loading { display: inline; }
-        p { line-height: 1.6; }
-        ul {
-          padding-left: 1.25rem;
-          margin: 0 0 1rem;
-          color: var(--ink-soft);
-          line-height: 1.6;
-        }
-        li { margin-bottom: 0.4rem; }
-        @media (max-width: 480px) {
-          .page-header {
-            padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 16px max(16px, env(safe-area-inset-left));
-          }
-          .brand-logo { width: min(224px, 100%); }
-          .page-shell {
-            padding: 24px max(16px, env(safe-area-inset-right)) max(48px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-            align-items: start;
-          }
-          .container { padding: 24px; }
-        }
-        @media (max-width: 767px) and (orientation: landscape) {
-          .page-header { padding-block: 12px; }
-          .brand-logo { width: min(192px, 100%); }
-          .page-shell { padding-block: 16px max(24px, env(safe-area-inset-bottom)); }
-        }
-        @media (prefers-color-scheme: dark) {
-          :root:not([data-theme="light"]) {
-            --ink: #f7fafc;
-            --ink-soft: #b7c6d1;
-            --paper: #0b1f33;
-            --card: #12283d;
-            --line: #355069;
-            --line-strong: #72899b;
-            --brand-2: #9fc1f9;
-            --danger: #ffb4a6;
-            --danger-bg: #3d2325;
-            --ok: #8ee2b7;
-            --ok-bg: #17392c;
-            --info: #9fc1f9;
-            --info-bg: #17334c;
-          }
-          :root:not([data-theme="light"]) .brand-logo-light { display: none; }
-          :root:not([data-theme="light"]) .brand-logo-dark { display: block; }
-          :root:not([data-theme="light"]) button {
-            background: #9fc1f9;
-            border-color: #9fc1f9;
-            color: #0b1f33;
-          }
-          :root:not([data-theme="light"]) button:hover {
-            background: #b7d1fb;
-            border-color: #b7d1fb;
-          }
-        }
-        :root[data-theme="dark"] {
-          --ink: #f7fafc;
-          --ink-soft: #b7c6d1;
-          --paper: #0b1f33;
-          --card: #12283d;
-          --line: #355069;
-          --line-strong: #72899b;
-          --brand-2: #9fc1f9;
-          --danger: #ffb4a6;
-          --danger-bg: #3d2325;
-          --ok: #8ee2b7;
-          --ok-bg: #17392c;
-          --info: #9fc1f9;
-          --info-bg: #17334c;
-        }
-        :root[data-theme="dark"] .brand-logo-light { display: none; }
-        :root[data-theme="dark"] .brand-logo-dark { display: block; }
-        :root[data-theme="dark"] button {
-          background: #9fc1f9;
-          border-color: #9fc1f9;
-          color: #0b1f33;
-        }
-        :root[data-theme="dark"] button:hover {
-          background: #b7d1fb;
-          border-color: #b7d1fb;
-        }
-        :root .password-control > button.password-toggle {
-          position: absolute;
-          top: 0;
-          right: 0;
-          min-height: 44px;
-          width: 44px;
-          padding: 12px;
-          background: transparent;
-          border: 0;
-          border-radius: 0;
-          color: var(--brand-2);
-          box-shadow: none;
-        }
-        :root .password-control > button.password-toggle:hover {
-          background: transparent;
-          color: var(--brand-2);
-          box-shadow: none;
-        }
-        .password-toggle svg {
-          display: block;
-          width: 18px;
-          height: 18px;
-          fill: currentColor;
-        }
-        .password-toggle svg.password-icon-visible { display: none; }
-        .password-toggle[aria-pressed="true"] .password-icon-hidden { display: none; }
-        .password-toggle[aria-pressed="true"] .password-icon-visible { display: block; }
-        .independence-disclaimer {
-          display: block;
-          margin-top: 4px;
-        }`;
-}
-
-function renderPage(title: string, body: string) {
-  return renderBrandedPage(title, body, renderInteractionPageStyles());
-}
-
-function loginView(
-  response: Response,
-  uid: string,
-  csrf: string,
-  error?: string,
-) {
-  const scriptNonce = getScriptNonce(response);
-  return renderPage(
-    "CQUT-Auth",
-    `
-    <h1>登录</h1>
-    <p class="hint">使用知行理工账号登录。密码仅用于本次认证，不会被保存。</p>
-    ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
-    <form class="login-form" method="post" action="/interaction/${encodeURIComponent(uid)}/login" data-login-form>
-      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-      <div class="field">
-        <label for="login-account">账号</label>
-        <input id="login-account" type="text" name="account" placeholder="学号/工号" autocomplete="username" required>
-      </div>
-      <div class="field">
-        <label for="login-password">密码</label>
-        <div class="password-control">
-          <input id="login-password" type="password" name="password" autocomplete="current-password" required>
-          <button class="password-toggle" type="button" data-password-toggle aria-controls="login-password" aria-label="显示密码" aria-pressed="false">
-            <svg class="password-icon-hidden" viewBox="64 64 896 896" aria-hidden="true" focusable="false">
-              <path d="M942.2 486.2Q889.47 375.11 816.7 305l-50.88 50.88C807.31 395.53 843.45 447.4 874.7 512 791.5 684.2 673.4 766 512 766q-72.67 0-133.87-22.38L323 798.75Q408 838 512 838q288.3 0 430.2-300.3a60.29 60.29 0 000-51.5zm-63.57-320.64L836 122.88a8 8 0 00-11.32 0L715.31 232.2Q624.86 186 512 186q-288.3 0-430.2 300.3a60.3 60.3 0 000 51.5q56.69 119.4 136.5 191.41L112.48 835a8 8 0 000 11.31L155.17 889a8 8 0 0011.31 0l712.15-712.12a8 8 0 000-11.32zM149.3 512C232.6 339.8 350.7 258 512 258c54.54 0 104.13 9.36 149.12 28.39l-70.3 70.3a176 176 0 00-238.13 238.13l-83.42 83.42C223.1 637.49 183.3 582.28 149.3 512zm246.7 0a112.11 112.11 0 01146.2-106.69L401.31 546.2A112 112 0 01396 512z"/>
-              <path d="M508 624c-3.46 0-6.87-.16-10.25-.47l-52.82 52.82a176.09 176.09 0 00227.42-227.42l-52.82 52.82c.31 3.38.47 6.79.47 10.25a111.94 111.94 0 01-112 112z"/>
-            </svg>
-            <svg class="password-icon-visible" viewBox="64 64 896 896" aria-hidden="true" focusable="false">
-              <path d="M942.2 486.2C847.4 286.5 704.1 186 512 186c-192.2 0-335.4 100.5-430.2 300.3a60.3 60.3 0 000 51.5C176.6 737.5 319.9 838 512 838c192.2 0 335.4-100.5 430.2-300.3 7.7-16.2 7.7-35 0-51.5zM512 766c-161.3 0-279.4-81.8-362.7-254C232.6 339.8 350.7 258 512 258c161.3 0 279.4 81.8 362.7 254C791.5 684.2 673.4 766 512 766zm-4-430c-97.2 0-176 78.8-176 176s78.8 176 176 176 176-78.8 176-176-78.8-176-176zm0 288c-61.9 0-112-50.1-112-112s50.1-112 112-112 112 50.1 112 112-50.1 112-112 112z"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-      <p class="pending" role="status" aria-live="polite">
-        <strong>正在登录</strong>
-        正在连接学校统一身份认证，请稍候。
-      </p>
-      <button type="submit" data-login-submit>
-        <span class="button-label">登录账号</span>
-        <span class="button-loading">登录中...</span>
-      </button>
-    </form>
-    <p class="independence-note">本服务由 CQUT-OpenProject 提供<span class="independence-disclaimer">* 「CQUT-OpenProject」是由学生及贡献者维护的开源社区，亦不代表学校官方或任何机构</span></p>
-    <script nonce="${escapeHtml(scriptNonce)}">
-      (() => {
-        const form = document.querySelector("[data-login-form]");
-        const submit = document.querySelector("[data-login-submit]");
-        const password = document.querySelector("#login-password");
-        const passwordToggle = document.querySelector("[data-password-toggle]");
-        if (!form || !submit) {
-          return;
-        }
-        passwordToggle?.addEventListener("click", () => {
-          if (!(password instanceof HTMLInputElement)) {
-            return;
-          }
-          const visible = password.type === "text";
-          password.type = visible ? "password" : "text";
-          passwordToggle.setAttribute("aria-label", visible ? "显示密码" : "隐藏密码");
-          passwordToggle.setAttribute("aria-pressed", String(!visible));
-        });
-        let submitted = false;
-        form.addEventListener("submit", (event) => {
-          if (submitted) {
-            event.preventDefault();
-            return;
-          }
-          if (typeof form.checkValidity === "function" && !form.checkValidity()) {
-            return;
-          }
-          submitted = true;
-          form.dataset.submitting = "true";
-          form.setAttribute("aria-busy", "true");
-          submit.setAttribute("disabled", "disabled");
-          passwordToggle?.setAttribute("disabled", "disabled");
-          for (const field of form.querySelectorAll('input[name="account"], input[name="password"]')) {
-            field.setAttribute("readonly", "readonly");
-          }
-        });
-      })();
-    </script>
-  `,
-  );
-}
-
-function interactionExpiredView() {
-  return renderPage(
-    "登录流程已过期",
-    `
-    <h1>登录流程已过期</h1>
-    <p class="error">当前登录授权流程已完成或已过期，请返回业务系统重新发起登录。</p>
-  `,
-  );
-}
-
-function profileEmailView(
-  uid: string,
-  csrf: string,
-  options: {
-    email?: string;
-    error?: string;
-    notice?: string;
-    verificationEnabled: boolean;
-  },
-) {
-  const hint = options.verificationEnabled
-    ? "请输入您的邮箱地址，系统会发送验证码进行校验。"
-    : "请输入您的邮箱地址，系统会以“未验证”状态保存。";
-  return renderPage(
-    "补充邮箱",
-    `
-    <h1>补充资料</h1>
-    <p class="hint">${escapeHtml(hint)}</p>
-    ${options.notice ? `<p class="success">${escapeHtml(options.notice)}</p>` : ""}
-    ${options.error ? `<p class="error">${escapeHtml(options.error)}</p>` : ""}
-    <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
-      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-      ${options.verificationEnabled ? '<input type="hidden" name="action" value="send_code">' : ""}
-      <input type="email" name="email" placeholder="邮箱地址" value="${escapeHtml(options.email ?? "")}" autocomplete="email" required>
-      <button type="submit">${options.verificationEnabled ? "发送验证码" : "继续"}</button>
-    </form>
-  `,
-  );
-}
-
-function profileVerifyCodeView(
-  uid: string,
-  csrf: string,
-  options: {
-    email: string;
-    error?: string;
-    notice?: string;
-    resendCooldownSeconds?: number;
-  },
-) {
-  const resendCooldownSeconds = options.resendCooldownSeconds ?? 0;
-  const disableResend = resendCooldownSeconds > 0;
-  return renderPage(
-    "验证邮箱",
-    `
-    <h1>验证邮箱</h1>
-    <p class="hint">验证码已发送到 <strong>${escapeHtml(options.email)}</strong>，请输入 6 位数字验证码。</p>
-    ${options.notice ? `<p class="success">${escapeHtml(options.notice)}</p>` : ""}
-    ${options.error ? `<p class="error">${escapeHtml(options.error)}</p>` : ""}
-    ${
-      disableResend
-        ? `<p class="hint">可在 ${resendCooldownSeconds} 秒后重新发送验证码。</p>`
-        : '<p class="hint">未收到验证码？可重新发送。</p>'
-    }
-    <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
-      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-      <input type="hidden" name="action" value="verify_code">
-      <input type="text" name="code" placeholder="6位验证码" autocomplete="one-time-code" inputmode="numeric" pattern="\\d{6}" required>
-      <button type="submit">验证并继续</button>
-    </form>
-    <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
-      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-      <input type="hidden" name="action" value="send_code">
-      <input type="hidden" name="email" value="${escapeHtml(options.email)}">
-      <button type="submit" class="secondary"${disableResend ? " disabled" : ""}>重新发送验证码</button>
-    </form>
-  `,
-  );
-}
-
-function generateVerificationCode() {
-  return String(randomInt(0, 1_000_000)).padStart(6, "0");
-}
-
-function hashEmailVerificationCode(
-  config: StaticConfig,
-  uid: string,
-  email: string,
-  code: string,
-) {
-  return createHmac("sha256", config.csrfSigningSecret)
-    .update(`${uid}:${email}:${code}`)
-    .digest("hex");
-}
-
-function getResendCooldownSeconds(
-  nextResendAt: number,
-  now = Math.floor(Date.now() / 1000),
-) {
-  return Math.max(0, nextResendAt - now);
-}
-
-async function finishInteractionLogin(
-  interactions: OidcInteractionPort,
-  request: Request,
-  response: Response,
-  pending: PendingInteractionLogin,
-) {
-  await interactions.finishLogin(request, response, {
-    accountId: pending.principal.subjectId,
-    authTime: pending.authTime,
-  });
-}
-
-function asStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  return value.filter(
-    (item): item is string => typeof item === "string" && item.length > 0,
-  );
-}
 
 const OIDC_SCOPE_LABELS: Readonly<Record<string, string>> = {
   openid: "身份认证",
@@ -697,26 +42,199 @@ const OIDC_SCOPE_LABELS: Readonly<Record<string, string>> = {
   student: "学籍信息",
 };
 
-function formatScopeList(value: string): string {
-  return value
+type CsrfTokenPayload = {
+  uid: string;
+  flow: CsrfFlow;
+  iat: number;
+  exp: number;
+  nonce_hash: string;
+};
+
+function secureEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+const signCsrf = (encoded: string, secret: string) =>
+  base64Url(createHmac("sha256", secret).update(encoded).digest());
+
+function issueCsrfToken(
+  res: Response,
+  config: StaticConfig,
+  uid: string,
+  flow: CsrfFlow,
+) {
+  const nonce = randomId("csrfn");
+  res.cookie(CSRF_NONCE_COOKIE_NAME, nonce, {
+    httpOnly: true,
+    secure: config.cookieSecure,
+    sameSite: "lax",
+    path: "/",
+  });
+  const iat = Math.floor(Date.now() / 1000);
+  const encoded = base64Url(
+    Buffer.from(
+      JSON.stringify({
+        uid,
+        flow,
+        iat,
+        exp: iat + config.csrfTokenTtlSeconds,
+        nonce_hash: sha256Base64Url(nonce),
+      } satisfies CsrfTokenPayload),
+      "utf8",
+    ),
+  );
+  return `${encoded}.${signCsrf(encoded, config.csrfSigningSecret)}`;
+}
+
+function validateCsrf(
+  req: Request,
+  config: StaticConfig,
+  uid: string,
+  flow: CsrfFlow,
+): boolean {
+  const segments =
+    typeof req.body?.csrf === "string" ? req.body.csrf.split(".") : undefined;
+  if (segments?.length !== 2 || !segments[0] || !segments[1]) return false;
+  const [encoded, sig] = segments;
+  if (!secureEqual(sig, signCsrf(encoded, config.csrfSigningSecret)))
+    return false;
+  let parsed: Partial<CsrfTokenPayload>;
+  try {
+    parsed = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8"),
+    ) as Partial<CsrfTokenPayload>;
+  } catch {
+    return false;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (
+    parsed.uid !== uid ||
+    parsed.flow !== flow ||
+    typeof parsed.iat !== "number" ||
+    typeof parsed.exp !== "number" ||
+    typeof parsed.nonce_hash !== "string" ||
+    parsed.exp < now ||
+    parsed.iat > now + 5
+  ) {
+    return false;
+  }
+  const nonce = parseCookies(req.headers.cookie)[CSRF_NONCE_COOKIE_NAME];
+  return Boolean(
+    nonce && secureEqual(parsed.nonce_hash, sha256Base64Url(nonce)),
+  );
+}
+
+const scriptNonce = (res: Response) =>
+  typeof res.locals["cspScriptNonce"] === "string"
+    ? res.locals["cspScriptNonce"]
+    : "";
+const alertTag = (text: string | undefined, kind: "error" | "success") =>
+  text
+    ? `<p class="${kind}" role="${kind === "error" ? "alert" : "status"}">${escapeHtml(text)}</p>`
+    : "";
+const hidden = (name: string, value: string) =>
+  `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
+const inlineScript = (res: Response, code: string) =>
+  `<script nonce="${escapeHtml(scriptNonce(res))}">${code}</script>`;
+const asStringArray = (v: unknown): string[] =>
+  Array.isArray(v)
+    ? v.filter((x): x is string => typeof x === "string" && !!x)
+    : [];
+const formatScopes = (v: string) =>
+  v
     .split(/\s+/)
     .filter(Boolean)
-    .map((scope) => {
-      const label = OIDC_SCOPE_LABELS[scope];
-      return label ? `${label}（${scope}）` : scope;
-    })
+    .map((s) => (OIDC_SCOPE_LABELS[s] ? `${OIDC_SCOPE_LABELS[s]}（${s}）` : s))
     .join(" · ");
+
+const LOGIN_SCRIPT = `(()=>{const f=document.querySelector("[data-login-form]"),s=document.querySelector("[data-login-submit]"),p=document.querySelector("#login-password"),t=document.querySelector("[data-password-toggle]");if(!f||!s)return;t?.addEventListener("click",()=>{if(!(p instanceof HTMLInputElement))return;const v=p.type==="text";p.type=v?"password":"text";t.setAttribute("aria-label",v?"显示密码":"隐藏密码");t.setAttribute("aria-pressed",String(!v));});let done=false;f.addEventListener("submit",e=>{if(done){e.preventDefault();return;}if(typeof f.checkValidity==="function"&&!f.checkValidity())return;done=true;f.dataset.submitting="true";f.setAttribute("aria-busy","true");s.setAttribute("disabled","disabled");t?.setAttribute("disabled","disabled");for(const x of f.querySelectorAll('input[name="account"], input[name="password"]'))x.setAttribute("readonly","readonly");});})();`;
+
+const CONSENT_SCRIPT = `(()=>{const f=document.querySelector("[data-consent-form]");if(!f)return;let done=false,sel="";for(const s of f.querySelectorAll("[data-consent-submit]"))s.addEventListener("click",()=>{sel=s.value||"";});f.addEventListener("submit",e=>{if(done){e.preventDefault();return;}const sub=e.submitter,act=sub&&"value"in sub?sub.value||sel:sel,inp=f.querySelector("[data-consent-action]");if(inp&&act){inp.setAttribute("name","action");inp.setAttribute("value",act);}done=true;f.dataset.submitting="true";f.setAttribute("aria-busy","true");for(const s of f.querySelectorAll("[data-consent-submit]"))s.setAttribute("disabled","disabled");});})();`;
+
+function loginView(res: Response, uid: string, csrf: string, error?: string) {
+  return renderPage(
+    "登录",
+    `<h1>登录</h1>
+    <p class="hint">使用知行理工账号登录。密码仅用于本次认证，不会被保存。</p>
+    ${alertTag(error, "error")}
+    <form class="login-form" method="post" action="/interaction/${encodeURIComponent(uid)}/login" data-login-form>
+      ${hidden("csrf", csrf)}
+      <div class="field"><label for="login-account">账号</label><input id="login-account" type="text" name="account" placeholder="学号或工号" autocomplete="username" required></div>
+      <div class="field"><label for="login-password">密码</label><div class="password-control"><input id="login-password" type="password" name="password" autocomplete="current-password" required><button class="password-toggle" type="button" data-password-toggle aria-controls="login-password" aria-label="显示密码" aria-pressed="false"><svg class="password-icon-hidden" viewBox="64 64 896 896" aria-hidden="true" focusable="false"><path d="M942.2 486.2Q889.47 375.11 816.7 305l-50.88 50.88C807.31 395.53 843.45 447.4 874.7 512 791.5 684.2 673.4 766 512 766q-72.67 0-133.87-22.38L323 798.75Q408 838 512 838q288.3 0 430.2-300.3a60.29 60.29 0 000-51.5zm-63.57-320.64L836 122.88a8 8 0 00-11.32 0L715.31 232.2Q624.86 186 512 186q-288.3 0-430.2 300.3a60.3 60.3 0 000 51.5q56.69 119.4 136.5 191.41L112.48 835a8 8 0 000 11.31L155.17 889a8 8 0 0011.31 0l712.15-712.12a8 8 0 000-11.32zM149.3 512C232.6 339.8 350.7 258 512 258c54.54 0 104.13 9.36 149.12 28.39l-70.3 70.3a176 176 0 00-238.13 238.13l-83.42 83.42C223.1 637.49 183.3 582.28 149.3 512zm246.7 0a112.11 112.11 0 01146.2-106.69L401.31 546.2A112 112 0 01396 512z"/><path d="M508 624c-3.46 0-6.87-.16-10.25-.47l-52.82 52.82a176.09 176.09 0 00227.42-227.42l-52.82 52.82c.31 3.38.47 6.79.47 10.25a111.94 111.94 0 01-112 112z"/></svg><svg class="password-icon-visible" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button></div></div>
+      <p class="pending" role="status" aria-live="polite"><strong>正在登录</strong>正在连接学校统一身份认证，请稍候。</p>
+      <button type="submit" data-login-submit><span class="button-label">登录</span><span class="button-loading">正在登录…</span></button>
+    </form>
+    <p class="independence-note">本服务由 CQUT-OpenProject 提供<span class="independence-disclaimer">本项目由学生和开源社区维护，不代表学校或其他机构。</span></p>
+    ${inlineScript(res, LOGIN_SCRIPT)}`,
+  );
+}
+
+function profileEmailView(
+  uid: string,
+  csrf: string,
+  opts: {
+    email?: string | undefined;
+    error?: string | undefined;
+    notice?: string | undefined;
+    verificationEnabled: boolean;
+  },
+) {
+  const hint = opts.verificationEnabled
+    ? "请输入您的邮箱地址，系统会发送验证码进行校验。"
+    : "请输入您的邮箱地址，系统会以“未验证”状态保存。";
+  return renderPage(
+    "补充邮箱",
+    `<h1>补充邮箱</h1><p class="hint">${escapeHtml(hint)}</p>${alertTag(opts.notice, "success")}${alertTag(opts.error, "error")}
+    <form method="post" action="/interaction/${encodeURIComponent(uid)}/profile">
+      ${hidden("csrf", csrf)}${opts.verificationEnabled ? hidden("action", "send_code") : ""}
+      <div class="field"><label for="profile-email">邮箱地址</label><input id="profile-email" type="email" name="email" value="${escapeHtml(opts.email ?? "")}" autocomplete="email" required></div>
+      <button type="submit">${opts.verificationEnabled ? "发送验证码" : "继续"}</button>
+    </form>`,
+  );
+}
+
+function profileVerifyCodeView(
+  res: Response,
+  uid: string,
+  csrf: string,
+  opts: {
+    email: string;
+    error?: string | undefined;
+    notice?: string | undefined;
+    resendCooldownSeconds?: number | undefined;
+  },
+) {
+  const cooldown = opts.resendCooldownSeconds ?? 0;
+  const actionUrl = `/interaction/${encodeURIComponent(uid)}/profile`;
+  const cooldownScript =
+    cooldown > 0
+      ? inlineScript(
+          res,
+          `const r=document.getElementById("resend-code"),h=document.getElementById("resend-status"),d=Date.now()+${cooldown}*1000;function u(){const s=Math.ceil((d-Date.now())/1000);if(s>0){r.textContent="重新发送验证码（"+s+" 秒）";setTimeout(u,1000);return;}r.disabled=false;r.textContent="重新发送验证码";h.textContent="未收到验证码？可重新发送。";}h.textContent="未收到验证码？倒计时结束后可重新发送。";u();`,
+        )
+      : "";
+  return renderPage(
+    "验证邮箱",
+    `<h1>验证邮箱</h1>
+    <p class="hint">验证码已发送到 <strong>${escapeHtml(opts.email)}</strong>，请输入 6 位数字验证码。</p>
+    ${alertTag(opts.notice, "success")}${alertTag(opts.error, "error")}
+    ${cooldown > 0 ? `<p class="hint" id="resend-status" role="status">${cooldown} 秒后可重新发送验证码。</p>` : '<p class="hint">未收到验证码？可重新发送。</p>'}
+    <form method="post" action="${actionUrl}">${hidden("csrf", csrf)}${hidden("action", "verify_code")}<div class="field"><label for="profile-code">邮箱验证码</label><input id="profile-code" type="text" name="code" maxlength="6" autocomplete="one-time-code" inputmode="numeric" pattern="\\d{6}" required></div><button type="submit">验证并继续</button></form>
+    <form method="post" action="${actionUrl}">${hidden("csrf", csrf)}${hidden("action", "send_code")}${hidden("email", opts.email)}<button id="resend-code" type="submit" class="secondary"${cooldown > 0 ? " disabled" : ""}>重新发送验证码</button></form>
+    ${cooldownScript}`,
+  );
 }
 
 function consentView(
-  response: Response,
+  res: Response,
   uid: string,
   csrf: string,
   details: any,
   error?: string,
   clientDisplayName?: string,
 ) {
-  const scriptNonce = getScriptNonce(response);
   const clientId =
     typeof details?.params?.client_id === "string"
       ? details.params.client_id
@@ -724,13 +242,15 @@ function consentView(
   const clientName = clientDisplayName?.trim() || clientId;
   const requestedScope =
     typeof details?.params?.scope === "string" ? details.params.scope : "";
+  const formattedRequested = formatScopes(requestedScope);
   const missingScopes = asStringArray(
     details?.prompt?.details?.missingOIDCScope,
   );
+  const formattedMissing = formatScopes(missingScopes.join(" "));
   const missingClaims = asStringArray(
     details?.prompt?.details?.missingOIDCClaims,
   );
-  const missingResourceScopes = Object.entries(
+  const missingResources = Object.entries(
     details?.prompt?.details?.missingResourceScopes ?? {},
   )
     .map(([indicator, scopes]) => ({
@@ -739,253 +259,99 @@ function consentView(
     }))
     .filter((entry) => entry.scopes.length > 0);
   const sections: string[] = [];
-
-  if (missingScopes.length > 0) {
+  if (missingScopes.length > 0 && formattedMissing !== formattedRequested) {
     sections.push(
-      `<p><strong>申请范围：</strong>${escapeHtml(formatScopeList(missingScopes.join(" ")))}</p>`,
+      `<p><strong>新增权限：</strong>${escapeHtml(formattedMissing)}</p>`,
     );
   }
   if (missingClaims.length > 0) {
     sections.push(
-      `<p><strong>申请声明：</strong>${escapeHtml(missingClaims.join(", "))}</p>`,
+      `<p><strong>申请的身份信息：</strong>${escapeHtml(missingClaims.join(", "))}</p>`,
     );
   }
-  if (missingResourceScopes.length > 0) {
+  if (missingResources.length > 0) {
     sections.push(
-      `<p><strong>资源范围：</strong></p><ul>${missingResourceScopes
-        .map(
-          (entry) =>
-            `<li>${escapeHtml(entry.indicator)}: ${escapeHtml(entry.scopes.join(" "))}</li>`,
-        )
-        .join("")}</ul>`,
+      `<p><strong>资源范围：</strong></p><ul>${missingResources.map((e) => `<li>${escapeHtml(e.indicator)}: ${escapeHtml(e.scopes.join(" "))}</li>`).join("")}</ul>`,
     );
   }
-  if (sections.length === 0) {
+  if (sections.length === 0 && missingScopes.length === 0) {
     sections.push('<p class="hint">没有额外申请的权限。</p>');
   }
-
   return renderPage(
-    "确认授权请求",
-    `
-    <h1>确认授权请求</h1>
+    "确认授权",
+    `<h1>确认授权</h1>
     <p class="hint">客户端 <strong>${escapeHtml(clientName)}</strong> 正在请求访问权限。</p>
-    ${requestedScope ? `<p class="hint"><strong>请求范围：</strong>${escapeHtml(formatScopeList(requestedScope))}</p>` : ""}
-    ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
-    ${sections.join("")}
+    ${requestedScope ? `<p class="hint"><strong>请求范围：</strong>${escapeHtml(formattedRequested)}</p>` : ""}
+    ${alertTag(error, "error")}${sections.join("")}
     <form class="login-form" method="post" action="/interaction/${encodeURIComponent(uid)}/consent" data-consent-form>
-      <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-      <input type="hidden" value="" data-consent-action>
-      <p class="pending" role="status" aria-live="polite">
-        <strong>正在处理</strong>
-        正在完成授权请求，请稍候。
-      </p>
-      <button type="submit" name="action" value="approve" data-consent-submit>
-        <span class="button-label">允许</span>
-        <span class="button-loading">处理中...</span>
-      </button>
-      <button type="submit" name="action" value="deny" class="secondary" data-consent-submit>拒绝</button>
+      ${hidden("csrf", csrf)}<input type="hidden" value="" data-consent-action>
+      <p class="pending" role="status" aria-live="polite"><strong>正在处理</strong>正在完成授权请求，请稍候。</p>
+      <button type="submit" name="action" value="approve" data-consent-submit><span class="button-label">允许访问</span><span class="button-loading">正在处理…</span></button>
+      <button type="submit" name="action" value="deny" class="secondary" data-consent-submit>拒绝访问</button>
     </form>
-    <script nonce="${escapeHtml(scriptNonce)}">
-      (() => {
-        const form = document.querySelector("[data-consent-form]");
-        if (!form) {
-          return;
-        }
-        let submitted = false;
-        let selectedAction = "";
-        for (const submit of form.querySelectorAll("[data-consent-submit]")) {
-          submit.addEventListener("click", () => {
-            selectedAction = submit.value || "";
-          });
-        }
-        form.addEventListener("submit", (event) => {
-          if (submitted) {
-            event.preventDefault();
-            return;
-          }
-          const submitter = event.submitter;
-          const action =
-            submitter && "value" in submitter
-              ? submitter.value || selectedAction
-              : selectedAction;
-          const actionInput = form.querySelector("[data-consent-action]");
-          if (actionInput && action) {
-            actionInput.setAttribute("name", "action");
-            actionInput.setAttribute("value", action);
-          }
-          submitted = true;
-          form.dataset.submitting = "true";
-          form.setAttribute("aria-busy", "true");
-          for (const submit of form.querySelectorAll("[data-consent-submit]")) {
-            submit.setAttribute("disabled", "disabled");
-          }
-        });
-      })();
-    </script>
-  `,
+    ${inlineScript(res, CONSENT_SCRIPT)}`,
   );
+}
+
+const hashEmailCode = (
+  config: StaticConfig,
+  uid: string,
+  email: string,
+  code: string,
+) =>
+  createHmac("sha256", config.csrfSigningSecret)
+    .update(`${uid}:${email}:${code}`)
+    .digest("hex");
+
+function emailVerifyChecks(
+  config: StaticConfig,
+  subjectId: string,
+  email: string,
+  ip: string,
+) {
+  const at = email.lastIndexOf("@");
+  const domain = at >= 0 ? email.slice(at + 1) : "";
+  return (
+    [
+      [
+        `subject:${subjectId}`,
+        config.emailVerifyRateLimitSubjectMax,
+        config.emailVerifyRateLimitSubjectWindowSeconds,
+      ],
+      [
+        `email:${sha256(email)}`,
+        config.emailVerifyRateLimitEmailMax,
+        config.emailVerifyRateLimitEmailWindowSeconds,
+      ],
+      [
+        `domain:${sha256(domain)}`,
+        config.emailVerifyRateLimitDomainMax,
+        config.emailVerifyRateLimitDomainWindowSeconds,
+      ],
+      [
+        `ip:${ip}`,
+        config.emailVerifyRateLimitIpMax,
+        config.emailVerifyRateLimitIpWindowSeconds,
+      ],
+    ] as const
+  ).map(([suffix, max, windowSeconds]) => ({
+    key: `oidc:email-verify:${suffix}`,
+    max,
+    windowSeconds,
+  }));
 }
 
 function isInteractionSessionNotFound(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const status =
-    (error as { status?: unknown; statusCode?: unknown }).status ??
-    (error as { statusCode?: unknown }).statusCode;
-  const description = (error as { error_description?: unknown })
-    .error_description;
+  if (!(error instanceof Error)) return false;
+  const err = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    error_description?: unknown;
+  };
   return (
     error.name === "SessionNotFound" ||
-    (status === 400 && description === "interaction session not found")
-  );
-}
-
-function handleInteractionRouteError(
-  error: unknown,
-  response: Response,
-  next: (error: unknown) => void,
-) {
-  if (isInteractionSessionNotFound(error)) {
-    console.warn("[oidc-op] stale interaction request", error);
-    setNoStore(response);
-    response.status(400).send(interactionExpiredView());
-    return;
-  }
-  next(error);
-}
-
-async function consumeLoginRateLimit(
-  config: StaticConfig,
-  rateLimitService: RateLimitService,
-  identity: {
-    ip: string;
-    account: string;
-  },
-  stage: "attempt" | "failure",
-): Promise<RateLimitDecision | undefined> {
-  const max =
-    stage === "attempt" ? config.loginRateLimitMax : config.loginFailureLimit;
-  const windowSeconds =
-    stage === "attempt"
-      ? config.loginRateLimitWindowSeconds
-      : config.loginFailureWindowSeconds;
-  const { decision } = await consumeRateLimitChecks(
-    rateLimitService,
-    loginRateLimitKeys(stage, identity.account, identity.ip).map((key) => ({
-      key,
-      max,
-      windowSeconds,
-    })),
-  );
-  return decision;
-}
-
-async function resetLoginFailureRateLimit(
-  rateLimitService: RateLimitService,
-  identity: {
-    ip: string;
-    account: string;
-  },
-) {
-  await Promise.all(
-    loginRateLimitKeys("failure", identity.account, identity.ip)
-      .filter((key) => !key.includes(":ip:"))
-      .map((key) => rateLimitService.reset(key)),
-  );
-}
-
-async function resetLoginAttemptRateLimit(
-  rateLimitService: RateLimitService,
-  identity: {
-    ip: string;
-    account: string;
-  },
-) {
-  await Promise.all(
-    loginRateLimitKeys("attempt", identity.account, identity.ip).map((key) =>
-      rateLimitService.reset(key),
-    ),
-  );
-}
-
-function emailVerifySubjectRateLimitKey(subjectId: string) {
-  return `oidc:email-verify:subject:${subjectId}`;
-}
-
-function emailVerifyEmailRateLimitKey(email: string) {
-  return `oidc:email-verify:email:${sha256(email)}`;
-}
-
-function emailVerifyDomainRateLimitKey(emailDomain: string) {
-  return `oidc:email-verify:domain:${sha256(emailDomain)}`;
-}
-
-function emailVerifyIpRateLimitKey(ip: string) {
-  return `oidc:email-verify:ip:${ip}`;
-}
-
-function getEmailDomain(email: string) {
-  const at = email.lastIndexOf("@");
-  return at >= 0 ? email.slice(at + 1) : "";
-}
-
-async function consumeEmailVerifyRateLimit(
-  config: StaticConfig,
-  rateLimitService: RateLimitService,
-  identity: {
-    subjectId: string;
-    email: string;
-    emailDomain: string;
-    ip: string;
-  },
-): Promise<RateLimitDecision | undefined> {
-  const { decision } = await consumeRateLimitChecks(rateLimitService, [
-    {
-      key: emailVerifySubjectRateLimitKey(identity.subjectId),
-      max: config.emailVerifyRateLimitSubjectMax,
-      windowSeconds: config.emailVerifyRateLimitSubjectWindowSeconds,
-    },
-    {
-      key: emailVerifyEmailRateLimitKey(identity.email),
-      max: config.emailVerifyRateLimitEmailMax,
-      windowSeconds: config.emailVerifyRateLimitEmailWindowSeconds,
-    },
-    {
-      key: emailVerifyDomainRateLimitKey(identity.emailDomain),
-      max: config.emailVerifyRateLimitDomainMax,
-      windowSeconds: config.emailVerifyRateLimitDomainWindowSeconds,
-    },
-    {
-      key: emailVerifyIpRateLimitKey(identity.ip),
-      max: config.emailVerifyRateLimitIpMax,
-      windowSeconds: config.emailVerifyRateLimitIpWindowSeconds,
-    },
-  ]);
-  return decision;
-}
-
-async function resetEmailVerifyRateLimit(
-  rateLimitService: RateLimitService,
-  identity: {
-    subjectId: string;
-    email: string;
-    emailDomain: string;
-    ip: string;
-  },
-) {
-  await Promise.all([
-    rateLimitService.reset(emailVerifySubjectRateLimitKey(identity.subjectId)),
-    rateLimitService.reset(emailVerifyEmailRateLimitKey(identity.email)),
-    rateLimitService.reset(emailVerifyDomainRateLimitKey(identity.emailDomain)),
-    rateLimitService.reset(emailVerifyIpRateLimitKey(identity.ip)),
-  ]);
-}
-
-function serviceUnavailableView() {
-  return renderPage(
-    "服务暂不可用",
-    `<p class="error">限流服务暂时不可用，请稍后重试。</p>`,
+    ((err.status ?? err.statusCode) === 400 &&
+      err.error_description === "interaction session not found")
   );
 }
 
@@ -1003,745 +369,555 @@ export function createInteractionRouter(
     parameterLimit: 10,
   });
 
-  async function loadInteractionContext(
+  const sendErrorPage = (
+    res: Response,
+    status: number,
+    title: string,
+    msg: string,
+    heading = false,
+  ) => {
+    res
+      .status(status)
+      .send(
+        renderPage(
+          title,
+          `${heading ? `<h1>${escapeHtml(title)}</h1>` : ""}${alertTag(msg, "error")}`,
+        ),
+      );
+  };
+  const sendUnsupported = (res: Response) => {
+    res
+      .status(400)
+      .send(renderPage("不支持的交互类型", "<p>当前交互类型暂不支持。</p>"));
+  };
+  const sendUnavailable = (res: Response) => {
+    res.setHeader("Retry-After", "60");
+    sendErrorPage(res, 503, "服务暂不可用", "限流服务暂时不可用，请稍后重试。");
+  };
+  const requireCsrf = (
+    req: Request,
+    res: Response,
     uid: string,
-    details: Awaited<ReturnType<OidcInteractionPort["details"]>>,
-  ) {
-    const clientId =
-      typeof details?.params?.client_id === "string"
-        ? details.params.client_id
-        : "";
-    const client = clientId
-      ? await persistence.clients.findOidcClient(clientId)
-      : null;
-    return {
-      pending: await persistence.artifacts.getInteractionLogin(uid),
-      autoConsent: Boolean(client?.autoConsent),
-      displayName: client?.displayName,
-    };
-  }
+    flow: CsrfFlow,
+  ) => {
+    if (validateCsrf(req, config, uid, flow)) return true;
+    sendErrorPage(res, 400, "无效请求", "CSRF 校验失败，请刷新后重试。");
+    return false;
+  };
+  const sendLogin = (
+    res: Response,
+    uid: string,
+    status: number,
+    error?: string,
+  ) =>
+    res
+      .status(status)
+      .send(
+        loginView(res, uid, issueCsrfToken(res, config, uid, "login"), error),
+      );
+  const sendConsent = (
+    res: Response,
+    uid: string,
+    status: number,
+    details: any,
+    displayName?: string,
+    error?: string,
+  ) =>
+    res
+      .status(status)
+      .send(
+        consentView(
+          res,
+          uid,
+          issueCsrfToken(res, config, uid, "consent"),
+          details,
+          error,
+          displayName,
+        ),
+      );
+  const sendProfileEmail = (
+    res: Response,
+    uid: string,
+    status: number,
+    opts: Parameters<typeof profileEmailView>[2],
+  ) =>
+    res
+      .status(status)
+      .send(
+        profileEmailView(
+          uid,
+          issueCsrfToken(res, config, uid, "profile"),
+          opts,
+        ),
+      );
+  const sendProfileVerify = (
+    res: Response,
+    uid: string,
+    status: number,
+    opts: Parameters<typeof profileVerifyCodeView>[3],
+  ) =>
+    res
+      .status(status)
+      .send(
+        profileVerifyCodeView(
+          res,
+          uid,
+          issueCsrfToken(res, config, uid, "profile"),
+          opts,
+        ),
+      );
 
-  router.get("/:uid", async (request, response, next) => {
-    try {
-      setNoStore(response);
-      const details = await interactions.details(request, response);
-      const uid =
-        typeof details?.uid === "string" && details.uid.length > 0
-          ? details.uid
-          : (request.params["uid"] ?? "");
-      const { pending, autoConsent, displayName } =
-        await loadInteractionContext(uid, details);
-      if (details.prompt.name === "consent") {
-        if (autoConsent) {
-          await interactions.finishConsent(request, response, details);
+  const handle =
+    (fn: (req: Request, res: Response) => Promise<void>) =>
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        await fn(req, res);
+      } catch (error) {
+        if (isInteractionSessionNotFound(error)) {
+          console.warn("[oidc-op] stale interaction request", error);
+          res.setHeader("Cache-Control", "no-store");
+          sendErrorPage(
+            res,
+            400,
+            "登录流程已过期",
+            "当前登录授权流程已完成或已过期，请返回业务系统重新发起登录。",
+            true,
+          );
           return;
         }
-        const csrf = issueCsrfToken(response, config, uid, "consent");
-        response
-          .status(200)
-          .send(
-            consentView(response, uid, csrf, details, undefined, displayName),
-          );
+        next(error);
+      }
+    };
+
+  const requireLogin = async (req: Request, res: Response, uid: string) => {
+    const details = await interactions.details(req, res);
+    if (details.prompt.name !== "login" || details.uid !== uid) {
+      sendUnsupported(res);
+      return null;
+    }
+    return details;
+  };
+  const findClient = (details: { params?: { client_id?: unknown } }) =>
+    typeof details.params?.client_id === "string"
+      ? persistence.clients.findOidcClient(details.params.client_id)
+      : Promise.resolve(null);
+  const finishLogin = (
+    req: Request,
+    res: Response,
+    pending: PendingInteractionLogin,
+  ) =>
+    interactions.finishLogin(req, res, {
+      accountId: pending.principal.subjectId,
+      authTime: pending.authTime,
+    });
+  const cooldownLeft = (
+    nextResendAt: number,
+    now = Math.floor(Date.now() / 1000),
+  ) => Math.max(0, nextResendAt - now);
+
+  router.get(
+    "/:uid",
+    handle(async (req, res) => {
+      const details = await interactions.details(req, res);
+      const uid =
+        typeof details?.uid === "string" && details.uid
+          ? details.uid
+          : routeParam(req, "uid");
+      if (details.prompt.name === "consent") {
+        const client = await findClient(details);
+        if (client?.autoConsent) {
+          await interactions.finishConsent(req, res, details);
+          return;
+        }
+        sendConsent(res, uid, 200, details, client?.displayName);
         return;
       }
       if (details.prompt.name !== "login") {
-        response
-          .status(400)
-          .send(
-            renderPage("不支持的交互类型", "<p>当前交互类型暂不支持。</p>"),
-          );
+        sendUnsupported(res);
         return;
       }
-      if (pending) {
-        response.redirect(
-          302,
-          `/interaction/${encodeURIComponent(uid)}/profile`,
-        );
+      if (await persistence.artifacts.getInteractionLogin(uid)) {
+        res.redirect(302, `/interaction/${encodeURIComponent(uid)}/profile`);
         return;
       }
-      const csrf = issueCsrfToken(response, config, uid, "login");
-      response.status(200).send(loginView(response, uid, csrf));
-    } catch (error) {
-      handleInteractionRouteError(error, response, next);
-    }
-  });
+      sendLogin(res, uid, 200);
+    }),
+  );
 
-  router.post("/:uid/consent", formParser, async (request, response, next) => {
-    try {
-      setNoStore(response);
-      const uid = request.params["uid"] ?? "";
-      if (
-        !validateCsrf(request, config, {
-          uid,
-          flow: "consent",
-          token:
-            typeof request.body?.csrf === "string"
-              ? request.body.csrf
-              : undefined,
-        })
-      ) {
-        response
-          .status(400)
-          .send(
-            renderPage(
-              "无效请求",
-              '<p class="error">CSRF 校验失败，请刷新后重试。</p>',
-            ),
-          );
-        return;
-      }
-      const details = await interactions.details(request, response);
+  router.post(
+    "/:uid/consent",
+    formParser,
+    handle(async (req, res) => {
+      const uid = routeParam(req, "uid");
+      if (!requireCsrf(req, res, uid, "consent")) return;
+      const details = await interactions.details(req, res);
       if (details.prompt.name !== "consent") {
-        response
-          .status(400)
-          .send(
-            renderPage("不支持的交互类型", "<p>当前交互类型暂不支持。</p>"),
-          );
+        sendUnsupported(res);
         return;
       }
-      const { displayName } = await loadInteractionContext(uid, details);
       const action =
-        typeof request.body?.action === "string" ? request.body.action : "";
+        typeof req.body?.action === "string" ? req.body.action : "";
       if (action === "approve") {
-        await interactions.finishConsent(request, response, details);
+        await interactions.finishConsent(req, res, details);
         return;
       }
       if (action === "deny") {
-        await interactions.denyConsent(request, response);
+        await interactions.denyConsent(req, res);
         return;
       }
-      const csrf = issueCsrfToken(response, config, uid, "consent");
-      response
-        .status(400)
-        .send(
-          consentView(
-            response,
-            uid,
-            csrf,
-            details,
-            "请选择允许或拒绝。",
-            displayName,
-          ),
-        );
-    } catch (error) {
-      handleInteractionRouteError(error, response, next);
-    }
-  });
-
-  router.post("/:uid/login", formParser, async (request, response, next) => {
-    try {
-      setNoStore(response);
-      const uid = request.params["uid"] ?? "";
-      if (
-        !validateCsrf(request, config, {
-          uid,
-          flow: "login",
-          token:
-            typeof request.body?.csrf === "string"
-              ? request.body.csrf
-              : undefined,
-        })
-      ) {
-        response
-          .status(400)
-          .send(
-            renderPage(
-              "无效请求",
-              '<p class="error">CSRF 校验失败，请刷新后重试。</p>',
-            ),
-          );
-        return;
-      }
-      const loginDetails = await interactions.details(request, response);
-      if (loginDetails.prompt.name !== "login" || loginDetails.uid !== uid) {
-        response
-          .status(400)
-          .send(
-            renderPage("不支持的交互类型", "<p>当前交互类型暂不支持。</p>"),
-          );
-        return;
-      }
-      const gateAcquired = await persistence.artifacts.tryAcquireLoginGate(
+      sendConsent(
+        res,
         uid,
-        LOGIN_GATE_TTL_SECONDS,
+        400,
+        details,
+        (await findClient(details))?.displayName,
+        "请选择允许或拒绝。",
       );
-      if (!gateAcquired) {
-        response
-          .status(400)
-          .send(
-            renderPage(
-              "正在处理登录",
-              '<p class="error">当前登录请求正在处理中，请稍候重试。</p>',
-            ),
-          );
+    }),
+  );
+
+  router.post(
+    "/:uid/login",
+    formParser,
+    handle(async (req, res) => {
+      const uid = routeParam(req, "uid");
+      if (!requireCsrf(req, res, uid, "login")) return;
+      const details = await requireLogin(req, res, uid);
+      if (!details) return;
+      if (
+        !(await persistence.artifacts.tryAcquireLoginGate(
+          uid,
+          LOGIN_GATE_TTL_SECONDS,
+        ))
+      ) {
+        sendErrorPage(
+          res,
+          400,
+          "正在处理登录",
+          "当前登录请求正在处理中，请稍候重试。",
+        );
         return;
       }
       try {
-        const account =
-          typeof request.body?.account === "string"
-            ? request.body.account.trim().toLowerCase()
-            : "";
-        const password =
-          typeof request.body?.password === "string"
-            ? request.body.password
-            : "";
-        if (!hasSafeCredentialLengths(account, password)) {
-          const csrf = issueCsrfToken(response, config, uid, "login");
-          response
-            .status(400)
-            .send(loginView(response, uid, csrf, "账号或密码长度无效。"));
+        const result = await executeInteractiveLogin({
+          config,
+          rateLimitService,
+          interactiveAuthenticator: services.interactiveAuthenticator,
+          request: req,
+          logLabel: "interactive",
+          emptyAccountKey: "unknown",
+        });
+        if (result.status === "invalid_length") {
+          sendLogin(res, uid, 400, "账号或密码长度无效。");
           return;
         }
-        const loginRateLimitIdentity = {
-          ip: resolveTrustedExpressRequestIp(config, request),
-          account: account || "unknown",
-        };
-        let precheck;
-        try {
-          precheck = await consumeLoginRateLimit(
-            config,
-            rateLimitService,
-            loginRateLimitIdentity,
-            "attempt",
+        if (result.status === "attempt_rate_limited") {
+          sendErrorPage(
+            res,
+            429,
+            "尝试过于频繁",
+            `${result.retryAfterSeconds} 秒后再试。`,
           );
-        } catch (error) {
-          if (error instanceof RateLimitUnavailableError) {
-            response
-              .status(503)
-              .setHeader("Retry-After", "60")
-              .send(serviceUnavailableView());
-            return;
-          }
-          throw error;
-        }
-        if (precheck) {
-          response
-            .status(429)
-            .send(
-              renderPage(
-                "尝试过于频繁",
-                `<p class="error">${precheck.retryAfterSeconds} 秒后再试。</p>`,
-              ),
-            );
           return;
         }
-
-        try {
-          const principal =
-            await services.interactiveAuthenticator.authenticate({
-              provider: config.authProvider,
-              account,
-              password,
-              ip: loginRateLimitIdentity.ip,
-              ...(request.get("user-agent")
-                ? { userAgent: request.get("user-agent") as string }
-                : {}),
-            });
-          await resetLoginFailureRateLimit(
-            rateLimitService,
-            loginRateLimitIdentity,
-          ).catch((error) => {
-            if (!(error instanceof RateLimitUnavailableError)) {
-              throw error;
-            }
-          });
-          const requestedScopes =
-            typeof loginDetails.params?.scope === "string"
-              ? new Set(loginDetails.params.scope.split(/\s+/).filter(Boolean))
-              : new Set<string>();
-          if (
-            requestedScopes.has("email") &&
-            (!principal.email ||
-              (config.emailVerificationEnabled && !principal.emailVerified))
-          ) {
-            await persistence.artifacts.saveInteractionLogin(uid, {
-              principal,
-              authTime: Math.floor(Date.now() / 1000),
-            });
-            response.redirect(
-              302,
-              `/interaction/${encodeURIComponent(uid)}/profile`,
-            );
-            return;
-          }
-          await finishInteractionLogin(interactions, request, response, {
-            principal,
-            authTime: Math.floor(Date.now() / 1000),
-          });
-        } catch (error) {
-          if (error instanceof RetryableProviderError) {
-            console.error(
-              "[oidc-op] interactive sign-in upstream unavailable",
-              error,
-            );
-            await resetLoginAttemptRateLimit(
-              rateLimitService,
-              loginRateLimitIdentity,
-            ).catch((resetError) => {
-              if (!(resetError instanceof RateLimitUnavailableError)) {
-                throw resetError;
-              }
-            });
-            response
-              .status(503)
-              .setHeader("Retry-After", "60")
-              .send(serviceUnavailableView());
-            return;
-          }
-          let failure;
-          try {
-            failure = await consumeLoginRateLimit(
-              config,
-              rateLimitService,
-              loginRateLimitIdentity,
-              "failure",
-            );
-          } catch (consumeError) {
-            if (consumeError instanceof RateLimitUnavailableError) {
-              await resetLoginAttemptRateLimit(
-                rateLimitService,
-                loginRateLimitIdentity,
-              ).catch((resetError) => {
-                if (!(resetError instanceof RateLimitUnavailableError)) {
-                  throw resetError;
-                }
-              });
-              response
-                .status(503)
-                .setHeader("Retry-After", "60")
-                .send(serviceUnavailableView());
-              return;
-            }
-            throw consumeError;
-          }
-          if (failure) {
-            response
-              .status(429)
-              .send(
-                renderPage(
-                  "失败次数过多",
-                  `<p class="error">失败次数过多，请在 ${failure.retryAfterSeconds} 秒后重试。</p>`,
-                ),
-              );
-            return;
-          }
-          const message = "登录失败，请检查账号或密码后重试。";
-          if (error instanceof IdentityCoreError || error instanceof Error) {
-            console.error("[oidc-op] interactive sign-in failed", error);
-          } else {
-            console.error("[oidc-op] interactive sign-in failed", { error });
-          }
-          const csrf = issueCsrfToken(response, config, uid, "login");
-          response.status(401).send(loginView(response, uid, csrf, message));
+        if (result.status === "failure_rate_limited") {
+          sendErrorPage(
+            res,
+            429,
+            "失败次数过多",
+            `失败次数过多，请在 ${result.retryAfterSeconds} 秒后重试。`,
+          );
+          return;
         }
+        if (
+          result.status === "upstream_unavailable" ||
+          result.status === "unavailable"
+        ) {
+          sendUnavailable(res);
+          return;
+        }
+        if (result.status !== "ok") {
+          sendLogin(res, uid, 401, "登录失败，请检查账号或密码后重试。");
+          return;
+        }
+        const { principal } = result;
+        const authTime = Math.floor(Date.now() / 1000);
+        const scopes = new Set(
+          typeof details.params?.scope === "string"
+            ? details.params.scope.split(/\s+/).filter(Boolean)
+            : [],
+        );
+        if (
+          scopes.has("email") &&
+          (!principal.email ||
+            (config.emailVerificationEnabled && !principal.emailVerified))
+        ) {
+          await persistence.artifacts.saveInteractionLogin(uid, {
+            principal,
+            authTime,
+          });
+          res.redirect(302, `/interaction/${encodeURIComponent(uid)}/profile`);
+          return;
+        }
+        await finishLogin(req, res, { principal, authTime });
       } finally {
         await persistence.artifacts
           .releaseLoginGate(uid)
           .catch(() => undefined);
       }
-    } catch (error) {
-      handleInteractionRouteError(error, response, next);
-    }
-  });
+    }),
+  );
 
-  router.get("/:uid/profile", async (request, response, next) => {
-    try {
-      setNoStore(response);
-      const uid = request.params["uid"] ?? "";
-      const details = await interactions.details(request, response);
-      const { pending } = await loadInteractionContext(uid, details);
-      if (details.prompt.name !== "login" || details.uid !== uid) {
-        response
-          .status(400)
-          .send(
-            renderPage("不支持的交互类型", "<p>当前交互类型暂不支持。</p>"),
-          );
-        return;
-      }
+  router.get(
+    "/:uid/profile",
+    handle(async (req, res) => {
+      const uid = routeParam(req, "uid");
+      if (!(await requireLogin(req, res, uid))) return;
+      const pending = await persistence.artifacts.getInteractionLogin(uid);
       if (!pending) {
-        response.redirect(302, `/interaction/${encodeURIComponent(uid)}`);
+        res.redirect(302, `/interaction/${encodeURIComponent(uid)}`);
         return;
       }
-      const csrf = issueCsrfToken(response, config, uid, "profile");
-      if (!config.emailVerificationEnabled) {
-        response.status(200).send(
-          profileEmailView(uid, csrf, {
-            verificationEnabled: false,
-            ...(pending.principal.email
-              ? { email: pending.principal.email }
-              : {}),
-          }),
-        );
+      if (config.emailVerificationEnabled && pending.emailVerification) {
+        sendProfileVerify(res, uid, 200, {
+          email: pending.emailVerification.email,
+          resendCooldownSeconds: cooldownLeft(
+            pending.emailVerification.nextResendAt,
+          ),
+        });
         return;
       }
-      if (pending.emailVerification) {
-        response.status(200).send(
-          profileVerifyCodeView(uid, csrf, {
-            email: pending.emailVerification.email,
-            resendCooldownSeconds: getResendCooldownSeconds(
-              pending.emailVerification.nextResendAt,
-            ),
-          }),
-        );
-        return;
-      }
-      response.status(200).send(
-        profileEmailView(uid, csrf, {
-          verificationEnabled: true,
-          ...(pending.principal.email
-            ? { email: pending.principal.email }
-            : {}),
-        }),
+      sendProfileEmail(res, uid, 200, {
+        verificationEnabled: config.emailVerificationEnabled,
+        email: pending.principal.email,
+      });
+    }),
+  );
+
+  async function handleSendCode(
+    req: Request,
+    res: Response,
+    uid: string,
+    pending: PendingInteractionLogin,
+    now: number,
+  ) {
+    const rawEmail =
+      typeof req.body?.email === "string"
+        ? req.body.email
+        : pending.emailVerification?.email;
+    const email =
+      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+    if (!isValidEmail(email)) {
+      sendProfileEmail(res, uid, 400, {
+        email,
+        error: "请输入有效的邮箱地址。",
+        verificationEnabled: true,
+      });
+      return;
+    }
+    if (
+      pending.emailVerification?.email === email &&
+      pending.emailVerification.nextResendAt > now
+    ) {
+      const left = pending.emailVerification.nextResendAt - now;
+      sendProfileVerify(res, uid, 429, {
+        email,
+        error: `请在 ${left} 秒后再重试发送。`,
+        resendCooldownSeconds: left,
+      });
+      return;
+    }
+    let rl;
+    try {
+      rl = await consumeRateLimitChecks(
+        rateLimitService,
+        emailVerifyChecks(
+          config,
+          pending.principal.subjectId,
+          email,
+          resolveTrustedExpressRequestIp(config, req),
+        ),
       );
     } catch (error) {
-      handleInteractionRouteError(error, response, next);
+      if (error instanceof RateLimitUnavailableError) {
+        sendUnavailable(res);
+        return;
+      }
+      throw error;
     }
-  });
-
-  router.post("/:uid/profile", formParser, async (request, response, next) => {
+    if (rl.decision && !rl.decision.allowed) {
+      const retry = rl.decision.retryAfterSeconds;
+      res.setHeader("Retry-After", String(retry));
+      const error = `发送过于频繁，请在 ${retry} 秒后再试。`;
+      if (pending.emailVerification?.email === email) {
+        sendProfileVerify(res, uid, 429, {
+          email,
+          error,
+          resendCooldownSeconds: retry,
+        });
+      } else {
+        sendProfileEmail(res, uid, 429, {
+          email,
+          error,
+          verificationEnabled: true,
+        });
+      }
+      return;
+    }
+    const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
     try {
-      setNoStore(response);
-      const uid = request.params["uid"] ?? "";
-      const details = await interactions.details(request, response);
-      const { pending } = await loadInteractionContext(uid, details);
-      if (details.prompt.name !== "login" || details.uid !== uid) {
-        response
-          .status(400)
-          .send(
-            renderPage("不支持的交互类型", "<p>当前交互类型暂不支持。</p>"),
-          );
-        return;
-      }
-      if (
-        !validateCsrf(request, config, {
-          uid,
-          flow: "profile",
-          token:
-            typeof request.body?.csrf === "string"
-              ? request.body.csrf
-              : undefined,
-        })
-      ) {
-        response
-          .status(400)
-          .send(
-            renderPage(
-              "无效请求",
-              '<p class="error">CSRF 校验失败，请刷新后重试。</p>',
-            ),
-          );
-        return;
-      }
+      await persistence.artifacts.saveInteractionLogin(uid, {
+        ...pending,
+        emailVerification: {
+          email,
+          codeHash: hashEmailCode(config, uid, email, code),
+          expiresAt: now + config.emailVerifyCodeTtlSeconds,
+          attempts: 0,
+          nextResendAt: now + config.emailVerifyResendCooldownSeconds,
+        },
+      });
+    } catch (error) {
+      await resetRateLimitKeys(rateLimitService, rl.consumedKeys);
+      throw error;
+    }
+    try {
+      await services.emailSender.sendVerificationCode({
+        to: email,
+        code,
+        interactionUid: uid,
+        expiresInSeconds: config.emailVerifyCodeTtlSeconds,
+      });
+    } catch (error) {
+      console.error("[oidc-op] email verification send failed", error);
+      await persistence.artifacts.saveInteractionLogin(uid, pending);
+      await resetRateLimitKeys(rateLimitService, rl.consumedKeys);
+      sendProfileEmail(res, uid, 503, {
+        email,
+        error: "验证码发送失败，请稍后重试。",
+        verificationEnabled: true,
+      });
+      return;
+    }
+    sendProfileVerify(res, uid, 200, {
+      email,
+      notice: "验证码已发送，请前往邮箱查看。",
+      resendCooldownSeconds: config.emailVerifyResendCooldownSeconds,
+    });
+  }
+
+  async function handleVerifyCode(
+    req: Request,
+    res: Response,
+    uid: string,
+    pending: PendingInteractionLogin,
+    now: number,
+  ) {
+    const v = pending.emailVerification;
+    if (!v) {
+      sendProfileEmail(res, uid, 400, {
+        error: "请先发送验证码。",
+        verificationEnabled: true,
+        email: pending.principal.email,
+      });
+      return;
+    }
+    const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+    if (!/^\d{6}$/.test(code)) {
+      sendProfileVerify(res, uid, 400, {
+        email: v.email,
+        error: "请输入 6 位数字验证码。",
+        resendCooldownSeconds: cooldownLeft(v.nextResendAt, now),
+      });
+      return;
+    }
+    const result = await persistence.artifacts.verifyInteractionEmailCode(
+      uid,
+      v.codeHash,
+      hashEmailCode(config, uid, v.email, code),
+      now,
+      config.emailVerifyMaxAttempts,
+    );
+    if (result.status === "incorrect") {
+      sendProfileVerify(res, uid, 400, {
+        email: result.email,
+        error: `验证码错误，还可尝试 ${result.attemptsRemaining} 次。`,
+        resendCooldownSeconds: cooldownLeft(result.nextResendAt, now),
+      });
+      return;
+    }
+    if (result.status === "expired" || result.status === "locked") {
+      sendProfileEmail(res, uid, 400, {
+        email: result.email,
+        error:
+          result.status === "expired"
+            ? "验证码已过期，请重新发送。"
+            : "验证码尝试次数过多，请重新发送。",
+        verificationEnabled: true,
+      });
+      return;
+    }
+    if (result.status === "missing" || result.status === "stale") {
+      res.redirect(303, `/interaction/${encodeURIComponent(uid)}/profile`);
+      return;
+    }
+    if (result.status !== "verified")
+      throw new Error("unexpected email verification result");
+    await services.interactiveAuthenticator.setVerifiedEmail(
+      result.pending.principal.subjectId,
+      result.email,
+    );
+    await finishLogin(req, res, result.pending);
+    await persistence.artifacts.deleteInteractionLogin(uid);
+  }
+
+  router.post(
+    "/:uid/profile",
+    formParser,
+    handle(async (req, res) => {
+      const uid = routeParam(req, "uid");
+      if (!(await requireLogin(req, res, uid))) return;
+      if (!requireCsrf(req, res, uid, "profile")) return;
+      const pending = await persistence.artifacts.getInteractionLogin(uid);
       if (!pending) {
-        response.redirect(302, `/interaction/${encodeURIComponent(uid)}`);
+        res.redirect(302, `/interaction/${encodeURIComponent(uid)}`);
         return;
       }
       if (!config.emailVerificationEnabled) {
         const email =
-          typeof request.body?.email === "string"
-            ? request.body.email.trim().toLowerCase()
+          typeof req.body?.email === "string"
+            ? req.body.email.trim().toLowerCase()
             : "";
         if (!isValidEmail(email)) {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(400).send(
-            profileEmailView(uid, csrf, {
-              email,
-              error: "请输入有效的邮箱地址。",
-              verificationEnabled: false,
-            }),
-          );
+          sendProfileEmail(res, uid, 400, {
+            email,
+            error: "请输入有效的邮箱地址。",
+            verificationEnabled: false,
+          });
           return;
         }
         await services.interactiveAuthenticator.setEmail(
           pending.principal.subjectId,
           email,
         );
-        await finishInteractionLogin(interactions, request, response, pending);
+        await finishLogin(req, res, pending);
         await persistence.artifacts.deleteInteractionLogin(uid);
         return;
       }
-
       const now = Math.floor(Date.now() / 1000);
       const action =
-        typeof request.body?.action === "string"
-          ? request.body.action
-          : "send_code";
-      if (action === "send_code") {
-        const emailRaw =
-          typeof request.body?.email === "string"
-            ? request.body.email
-            : pending.emailVerification?.email;
-        const email =
-          typeof emailRaw === "string" ? emailRaw.trim().toLowerCase() : "";
-        if (!isValidEmail(email)) {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(400).send(
-            profileEmailView(uid, csrf, {
-              email,
-              error: "请输入有效的邮箱地址。",
-              verificationEnabled: true,
-            }),
-          );
-          return;
-        }
-        if (
-          pending.emailVerification &&
-          pending.emailVerification.email === email &&
-          pending.emailVerification.nextResendAt > now
-        ) {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(429).send(
-            profileVerifyCodeView(uid, csrf, {
-              email,
-              error: `请在 ${pending.emailVerification.nextResendAt - now} 秒后再重试发送。`,
-              resendCooldownSeconds:
-                pending.emailVerification.nextResendAt - now,
-            }),
-          );
-          return;
-        }
-
-        const ip = resolveTrustedExpressRequestIp(config, request);
-        const emailDomain = getEmailDomain(email);
-        let globalRateLimitDecision: RateLimitDecision | undefined;
-        try {
-          globalRateLimitDecision = await consumeEmailVerifyRateLimit(
-            config,
-            rateLimitService,
-            {
-              subjectId: pending.principal.subjectId,
-              email,
-              emailDomain,
-              ip,
-            },
-          );
-        } catch (error) {
-          if (error instanceof RateLimitUnavailableError) {
-            await resetEmailVerifyRateLimit(rateLimitService, {
-              subjectId: pending.principal.subjectId,
-              email,
-              emailDomain,
-              ip,
-            }).catch((resetError) => {
-              if (!(resetError instanceof RateLimitUnavailableError)) {
-                throw resetError;
-              }
-            });
-            response
-              .status(503)
-              .setHeader("Retry-After", "60")
-              .send(serviceUnavailableView());
-            return;
-          }
-          throw error;
-        }
-        if (globalRateLimitDecision && !globalRateLimitDecision.allowed) {
-          const retryAfterSeconds = globalRateLimitDecision.retryAfterSeconds;
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.setHeader("Retry-After", String(retryAfterSeconds));
-          const errorMessage = `发送过于频繁，请在 ${retryAfterSeconds} 秒后再试。`;
-          if (
-            pending.emailVerification &&
-            pending.emailVerification.email === email
-          ) {
-            response.status(429).send(
-              profileVerifyCodeView(uid, csrf, {
-                email,
-                error: errorMessage,
-                resendCooldownSeconds: retryAfterSeconds,
-              }),
-            );
-            return;
-          }
-          response.status(429).send(
-            profileEmailView(uid, csrf, {
-              email,
-              error: errorMessage,
-              verificationEnabled: true,
-            }),
-          );
-          return;
-        }
-
-        const code = generateVerificationCode();
-        const updatedPending: PendingInteractionLogin = {
-          ...pending,
-          emailVerification: {
-            email,
-            codeHash: hashEmailVerificationCode(config, uid, email, code),
-            expiresAt: now + config.emailVerifyCodeTtlSeconds,
-            attempts: 0,
-            nextResendAt: now + config.emailVerifyResendCooldownSeconds,
-          },
-        };
-        try {
-          await persistence.artifacts.saveInteractionLogin(uid, updatedPending);
-        } catch (error) {
-          await resetEmailVerifyRateLimit(rateLimitService, {
-            subjectId: pending.principal.subjectId,
-            email,
-            emailDomain,
-            ip,
-          }).catch((resetError) => {
-            if (!(resetError instanceof RateLimitUnavailableError)) {
-              throw resetError;
-            }
-          });
-          throw error;
-        }
-        try {
-          await services.emailSender.sendVerificationCode({
-            to: email,
-            code,
-            interactionUid: uid,
-            expiresInSeconds: config.emailVerifyCodeTtlSeconds,
-          });
-        } catch (error) {
-          console.error("[oidc-op] email verification send failed", error);
-          await persistence.artifacts.saveInteractionLogin(uid, pending);
-          await resetEmailVerifyRateLimit(rateLimitService, {
-            subjectId: pending.principal.subjectId,
-            email,
-            emailDomain,
-            ip,
-          }).catch((resetError) => {
-            if (!(resetError instanceof RateLimitUnavailableError)) {
-              throw resetError;
-            }
-          });
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(503).send(
-            profileEmailView(uid, csrf, {
-              email,
-              error: "验证码发送失败，请稍后重试。",
-              verificationEnabled: true,
-            }),
-          );
-          return;
-        }
-        const csrf = issueCsrfToken(response, config, uid, "profile");
-        response.status(200).send(
-          profileVerifyCodeView(uid, csrf, {
-            email,
-            notice: "验证码已发送，请前往邮箱查看。",
-            resendCooldownSeconds: config.emailVerifyResendCooldownSeconds,
-          }),
-        );
-        return;
-      }
-
-      if (action === "verify_code") {
-        const verification = pending.emailVerification;
-        if (!verification) {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(400).send(
-            profileEmailView(uid, csrf, {
-              error: "请先发送验证码。",
-              verificationEnabled: true,
-              ...(pending.principal.email
-                ? { email: pending.principal.email }
-                : {}),
-            }),
-          );
-          return;
-        }
-        const code =
-          typeof request.body?.code === "string"
-            ? request.body.code.trim()
-            : "";
-        if (!/^\d{6}$/.test(code)) {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(400).send(
-            profileVerifyCodeView(uid, csrf, {
-              email: verification.email,
-              error: "请输入 6 位数字验证码。",
-              resendCooldownSeconds: getResendCooldownSeconds(
-                verification.nextResendAt,
-                now,
-              ),
-            }),
-          );
-          return;
-        }
-        const inputHash = hashEmailVerificationCode(
-          config,
-          uid,
-          verification.email,
-          code,
-        );
-        const result = await persistence.artifacts.verifyInteractionEmailCode(
-          uid,
-          verification.codeHash,
-          inputHash,
-          now,
-          config.emailVerifyMaxAttempts,
-        );
-        if (result.status === "incorrect") {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(400).send(
-            profileVerifyCodeView(uid, csrf, {
-              email: result.email,
-              error: `验证码错误，还可尝试 ${result.attemptsRemaining} 次。`,
-              resendCooldownSeconds: getResendCooldownSeconds(
-                result.nextResendAt,
-                now,
-              ),
-            }),
-          );
-          return;
-        }
-        if (result.status === "expired" || result.status === "locked") {
-          const csrf = issueCsrfToken(response, config, uid, "profile");
-          response.status(400).send(
-            profileEmailView(uid, csrf, {
-              email: result.email,
-              error:
-                result.status === "expired"
-                  ? "验证码已过期，请重新发送。"
-                  : "验证码尝试次数过多，请重新发送。",
-              verificationEnabled: true,
-            }),
-          );
-          return;
-        }
-        if (result.status === "missing" || result.status === "stale") {
-          response.redirect(
-            303,
-            `/interaction/${encodeURIComponent(uid)}/profile`,
-          );
-          return;
-        }
-        if (result.status !== "verified") {
-          throw new Error("unexpected email verification result");
-        }
-        await services.interactiveAuthenticator.setVerifiedEmail(
-          result.pending.principal.subjectId,
-          result.email,
-        );
-        await finishInteractionLogin(
-          interactions,
-          request,
-          response,
-          result.pending,
-        );
-        await persistence.artifacts.deleteInteractionLogin(uid);
-        return;
-      }
-
-      const csrf = issueCsrfToken(response, config, uid, "profile");
-      response.status(400).send(
-        profileEmailView(uid, csrf, {
-          error: "无效操作，请重试。",
-          verificationEnabled: true,
-          ...(pending.principal.email
-            ? { email: pending.principal.email }
-            : {}),
-        }),
-      );
-    } catch (error) {
-      handleInteractionRouteError(error, response, next);
-    }
-  });
+        typeof req.body?.action === "string" ? req.body.action : "send_code";
+      if (action === "send_code")
+        return handleSendCode(req, res, uid, pending, now);
+      if (action === "verify_code")
+        return handleVerifyCode(req, res, uid, pending, now);
+      sendProfileEmail(res, uid, 400, {
+        error: "无效操作，请重试。",
+        verificationEnabled: true,
+        email: pending.principal.email,
+      });
+    }),
+  );
 
   return router;
 }

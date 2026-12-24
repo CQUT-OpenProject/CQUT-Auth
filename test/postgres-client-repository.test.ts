@@ -28,10 +28,13 @@ const input = {
   scopeWhitelist: ["openid", "profile"],
 };
 const webInput = { ...input, clientType: "web" as const };
-const artifactSecret = "postgres-client-artifact-secret";
-const clientHash = (clientId: string) =>
-  createHmac("sha256", artifactSecret).update(clientId).digest("hex");
-const projectId = "pg_project";
+const clientHash = (id: string) =>
+  createHmac("sha256", "postgres-client-artifact-secret")
+    .update(id)
+    .digest("hex");
+const pid = "pg_project";
+const okCount = (r: PromiseSettledResult<unknown>[]) =>
+  r.filter((x) => x.status === "fulfilled").length;
 
 describe.skipIf(!databaseUrl)(
   "PostgreSQL enforces client revision transactions and concurrency",
@@ -39,39 +42,41 @@ describe.skipIf(!databaseUrl)(
   () => {
     const pool = new Pool({ connectionString: databaseUrl });
     let schema = "";
-    let sequence = 0;
+    let seq = 0;
 
     beforeAll(async () => {
-      const schemaWithScheduler = await readFile(
+      const sql = await readFile(
         new URL("../scripts/init-db.sql", import.meta.url),
         "utf8",
       );
-      schema = schemaWithScheduler.split(
-        "create extension if not exists pg_cron;",
-      )[0]!;
+      schema = sql.split("create extension if not exists pg_cron;")[0]!;
     });
 
     afterAll(async () => {
       await pool.end();
     });
 
+    const countQuery = async (sql: string, values?: unknown[]) =>
+      Number((await pool.query(sql, values)).rows[0]?.["count"]);
+
+    const insertMember = (projectId: string, subjectId: string, role: string) =>
+      pool.query(
+        "insert into project_members (project_id, subject_id, role) values ($1, $2, $3)",
+        [projectId, subjectId, role],
+      );
+
     async function reset(now: () => Date = () => new Date()) {
       await pool.query("drop schema public cascade; create schema public");
       await pool.query(schema);
       await pool.query(
-        `insert into subjects (subject_id) values ($1), ($2), ($3)`,
+        "insert into subjects (subject_id) values ($1), ($2), ($3)",
         [owner.subjectId, maintainer.subjectId, admin.subjectId],
       );
       await pool.query(
-        `insert into projects (project_id, name, created_by_subject_id)
-         values ($1, 'PostgreSQL project', $2)`,
-        [projectId, owner.subjectId],
+        "insert into projects (project_id, name, created_by_subject_id) values ($1, 'PostgreSQL project', $2)",
+        [pid, owner.subjectId],
       );
-      await pool.query(
-        `insert into project_members (project_id, subject_id, role)
-         values ($1, $2, 'owner')`,
-        [projectId, owner.subjectId],
-      );
+      await insertMember(pid, owner.subjectId, "owner");
       const repository = new PostgresOidcClientRepository(pool, clientHash);
       const projects = new ProjectRepositoryImpl(
         () => pool,
@@ -82,7 +87,7 @@ describe.skipIf(!databaseUrl)(
         new ProjectAccessService(projects),
         "test",
         {
-          createClientId: () => `pg_client_${++sequence}`,
+          createClientId: () => `pg_client_${++seq}`,
           maxClientsPerProject: 20,
           adminQuotaExempt: false,
           now,
@@ -91,17 +96,15 @@ describe.skipIf(!databaseUrl)(
       return { repository, projects, service };
     }
 
-    async function createActive(service: ClientManagementService) {
-      const created = await service.create(owner, projectId, input);
-      return created.client;
-    }
+    const createActive = async (service: ClientManagementService) =>
+      (await service.create(owner, pid, input)).client;
 
     test("client lists use bounded queries and preserve complete client details", async () => {
       const { repository, service } = await reset();
       const created = await Promise.all([
-        service.create(owner, projectId, webInput),
-        service.create(owner, projectId, webInput),
-        service.create(owner, projectId, input),
+        service.create(owner, pid, webInput),
+        service.create(owner, pid, webInput),
+        service.create(owner, pid, input),
       ]);
       const details = await Promise.all(
         created.map(({ client }) =>
@@ -110,15 +113,13 @@ describe.skipIf(!databaseUrl)(
       );
       const queries = vi.spyOn(pool, "query");
       try {
-        const listed = await repository.listOidcClientsByProject(projectId);
+        const listed = await repository.listOidcClientsByProject(pid);
         assert.equal(queries.mock.calls.length, 2);
         assert.equal(listed.length, 3);
-        for (const detail of details) {
+        for (const d of details) {
           assert.deepEqual(
-            listed.find(
-              (entry) => entry.client.clientId === detail!.client.clientId,
-            ),
-            detail,
+            listed.find((e) => e.client.clientId === d!.client.clientId),
+            d,
           );
         }
         queries.mockClear();
@@ -128,12 +129,9 @@ describe.skipIf(!databaseUrl)(
         );
         assert.equal(queries.mock.calls.length, 1);
         queries.mockClear();
-        const uris = await repository.listActiveOidcClientRedirectUris();
         assert.deepEqual(
-          uris.sort(),
-          details
-            .flatMap((detail) => detail!.activeRevision!.redirectUris)
-            .sort(),
+          (await repository.listActiveOidcClientRedirectUris()).sort(),
+          details.flatMap((d) => d!.activeRevision!.redirectUris).sort(),
         );
         assert.equal(queries.mock.calls.length, 1);
       } finally {
@@ -150,10 +148,10 @@ describe.skipIf(!databaseUrl)(
         [owner.subjectId],
       );
       const sessions = new ManagementSessionRepositoryImpl(() => pool);
-      const connection = await pool.connect();
+      const conn = await pool.connect();
       try {
-        await connection.query("begin");
-        await connection.query(
+        await conn.query("begin");
+        await conn.query(
           "select token_hash from management_sessions where token_hash='synthetic-expired-1' for update",
         );
         const now = new Date().toISOString();
@@ -163,201 +161,156 @@ describe.skipIf(!databaseUrl)(
           1,
         );
         assert.ok(await sessions.findManagementSession("synthetic-expired-1"));
-        await connection.query("rollback");
+        await conn.query("rollback");
         assert.equal(
           await sessions.deleteExpiredManagementSessions(now, 10),
           1,
         );
-        const indexes = await pool.query(
-          "select indexname from pg_indexes where tablename='management_sessions' and indexname='idx_management_sessions_subject_id'",
+        assert.equal(
+          (
+            await pool.query(
+              "select indexname from pg_indexes where schemaname='public' and tablename='management_sessions' and indexname='idx_management_sessions_subject_id'",
+            )
+          ).rowCount,
+          1,
         );
-        assert.equal(indexes.rowCount, 1);
       } finally {
-        await connection.query("rollback");
-        connection.release();
+        await conn.query("rollback");
+        conn.release();
       }
     });
 
-    test("rejects a client update after its maintainer is concurrently removed", async () => {
-      const { repository, projects, service } = await reset();
-      const created = await service.create(owner, projectId, input);
-      await pool.query(
-        `insert into project_members (project_id, subject_id, role)
-             values ($1, $2, 'maintainer')`,
-        [projectId, maintainer.subjectId],
-      );
-      let releaseWrite!: () => void;
-      const writePaused = new Promise<void>((resolve) => {
-        releaseWrite = resolve;
-      });
-      let writeReached!: () => void;
-      const reachedRepository = new Promise<void>((resolve) => {
-        writeReached = resolve;
-      });
-      const update = repository.updateOidcClientMetadata.bind(repository);
-      repository.updateOidcClientMetadata = async (...args) => {
-        writeReached();
-        await writePaused;
-        return update(...args);
-      };
-      const pending = service.update(
-        maintainer,
-        projectId,
-        created.client.clientId,
-        {
-          clientVersion: created.client.clientVersion,
-          displayName: "Must not commit",
-        },
-      );
-      await reachedRepository;
-      const removed = await projects.removeProjectMember(
-        projectId,
-        maintainer.subjectId,
-        1,
-        new Date().toISOString(),
-        {
-          projectId,
-          actorSubjectId: owner.subjectId,
-          targetSubjectId: maintainer.subjectId,
-          action: "project.member_removed",
-          changedFields: ["role"],
-          previousRole: "maintainer",
-          createdAt: new Date().toISOString(),
-        },
-      );
-      assert.equal(removed.status, "updated");
-      releaseWrite();
-      await assert.rejects(pending);
-      const current = await repository.findManagedOidcClient(
-        created.client.clientId,
-      );
-      assert.equal(current?.client.displayName, input.displayName);
-      assert.equal(
+    test.each<
+      [
+        string,
         (
-          await repository.listOidcClientAuditLogs(created.client.clientId)
-        ).filter((audit) => audit.action === "client.updated").length,
-        0,
-      );
-    });
-
-    test("rejects client creation after its maintainer is concurrently removed", async () => {
-      const { repository, projects, service } = await reset();
-      await pool.query(
-        `insert into project_members (project_id, subject_id, role)
-             values ($1, $2, 'maintainer')`,
-        [projectId, maintainer.subjectId],
-      );
-      let releaseWrite!: () => void;
-      const writePaused = new Promise<void>((resolve) => {
-        releaseWrite = resolve;
-      });
-      let writeReached!: () => void;
-      const reachedRepository = new Promise<void>((resolve) => {
-        writeReached = resolve;
-      });
-      const create = repository.createOidcClient.bind(repository);
-      repository.createOidcClient = async (...args) => {
-        writeReached();
-        await writePaused;
-        return create(...args);
-      };
-      const pending = service.create(maintainer, projectId, input);
-      await reachedRepository;
-      const removed = await projects.removeProjectMember(
-        projectId,
-        maintainer.subjectId,
-        1,
-        new Date().toISOString(),
-        {
-          projectId,
-          actorSubjectId: owner.subjectId,
-          targetSubjectId: maintainer.subjectId,
-          action: "project.member_removed",
-          changedFields: ["role"],
-          previousRole: "maintainer",
-          createdAt: new Date().toISOString(),
+          | "updateOidcClientMetadata"
+          | "createOidcClient"
+          | "rotateOidcClientSecret"
+        ),
+        (ctx: Awaited<ReturnType<typeof reset>>) => Promise<{
+          pending: Promise<unknown>;
+          verify: () => Promise<void>;
+        }>,
+      ]
+    >([
+      [
+        "a client update",
+        "updateOidcClientMetadata",
+        async ({ repository, service }) => {
+          const { client } = await service.create(owner, pid, input);
+          return {
+            pending: service.update(maintainer, pid, client.clientId, {
+              clientVersion: client.clientVersion,
+              displayName: "Must not commit",
+            }),
+            verify: async () => {
+              const cur = await repository.findManagedOidcClient(
+                client.clientId,
+              );
+              assert.equal(cur?.client.displayName, input.displayName);
+              assert.equal(
+                (
+                  await repository.listOidcClientAuditLogs(client.clientId)
+                ).filter((a) => a.action === "client.updated").length,
+                0,
+              );
+            },
+          };
         },
-      );
-      assert.equal(removed.status, "updated");
-      releaseWrite();
-      await assert.rejects(pending);
-      assert.equal(await repository.countOidcClients(), 0);
-      assert.equal(
-        (await repository.listOidcClientAuditLogs()).filter(
-          (audit) => audit.action === "client.created",
-        ).length,
-        0,
-      );
-    });
-
-    test("rejects secret rotation after its maintainer is concurrently removed", async () => {
-      const { repository, projects, service } = await reset();
-      const created = await service.create(owner, projectId, webInput);
-      await pool.query(
-        `insert into project_members (project_id, subject_id, role)
-             values ($1, $2, 'maintainer')`,
-        [projectId, maintainer.subjectId],
-      );
-      let releaseWrite!: () => void;
-      const writePaused = new Promise<void>((resolve) => {
-        releaseWrite = resolve;
-      });
-      let writeReached!: () => void;
-      const reachedRepository = new Promise<void>((resolve) => {
-        writeReached = resolve;
-      });
-      const rotate = repository.rotateOidcClientSecret.bind(repository);
-      repository.rotateOidcClientSecret = async (...args) => {
-        writeReached();
-        await writePaused;
-        return rotate(...args);
-      };
-      const pending = service.rotateSecret(
-        maintainer,
-        projectId,
-        created.client.clientId,
-        {
-          clientVersion: created.client.clientVersion,
-          gracePeriodSeconds: 60,
+      ],
+      [
+        "client creation",
+        "createOidcClient",
+        async ({ repository, service }) => ({
+          pending: service.create(maintainer, pid, input),
+          verify: async () => {
+            assert.equal(await repository.countOidcClients(), 0);
+            assert.equal(
+              (await repository.listOidcClientAuditLogs()).filter(
+                (a) => a.action === "client.created",
+              ).length,
+              0,
+            );
+          },
+        }),
+      ],
+      [
+        "secret rotation",
+        "rotateOidcClientSecret",
+        async ({ repository, service }) => {
+          const { client } = await service.create(owner, pid, webInput);
+          return {
+            pending: service.rotateSecret(maintainer, pid, client.clientId, {
+              clientVersion: client.clientVersion,
+              gracePeriodSeconds: 60,
+            }),
+            verify: async () => {
+              assert.equal(
+                (await repository.findManagedOidcClient(client.clientId))
+                  ?.secrets.length,
+                1,
+              );
+              assert.equal(
+                (
+                  await repository.listOidcClientAuditLogs(client.clientId)
+                ).filter((a) => a.action === "client.secret_rotated").length,
+                0,
+              );
+            },
+          };
         },
-      );
-      await reachedRepository;
-      const removed = await projects.removeProjectMember(
-        projectId,
-        maintainer.subjectId,
-        1,
-        new Date().toISOString(),
-        {
-          projectId,
-          actorSubjectId: owner.subjectId,
-          targetSubjectId: maintainer.subjectId,
-          action: "project.member_removed",
-          changedFields: ["role"],
-          previousRole: "maintainer",
-          createdAt: new Date().toISOString(),
-        },
-      );
-      assert.equal(removed.status, "updated");
-      releaseWrite();
-      await assert.rejects(pending);
-      const current = await repository.findManagedOidcClient(
-        created.client.clientId,
-      );
-      assert.equal(current?.secrets.length, 1);
-      assert.equal(
-        (
-          await repository.listOidcClientAuditLogs(created.client.clientId)
-        ).filter((audit) => audit.action === "client.secret_rotated").length,
-        0,
-      );
-    });
+      ],
+    ])(
+      "rejects %s after its maintainer is concurrently removed",
+      async (_label, method, setup) => {
+        const ctx = await reset();
+        await insertMember(pid, maintainer.subjectId, "maintainer");
+        let releaseWrite!: () => void;
+        let writeReached!: () => void;
+        const paused = new Promise<void>((r) => {
+          releaseWrite = r;
+        });
+        const reached = new Promise<void>((r) => {
+          writeReached = r;
+        });
+        const orig = ctx.repository[method].bind(ctx.repository) as (
+          ...args: unknown[]
+        ) => Promise<unknown>;
+        (ctx.repository as unknown as Record<string, unknown>)[method] = async (
+          ...args: unknown[]
+        ) => {
+          writeReached();
+          await paused;
+          return orig(...args);
+        };
+        const { pending, verify } = await setup(ctx);
+        await reached;
+        const now = new Date().toISOString();
+        const removed = await ctx.projects.removeProjectMember(
+          pid,
+          maintainer.subjectId,
+          1,
+          now,
+          {
+            projectId: pid,
+            actorSubjectId: owner.subjectId,
+            targetSubjectId: maintainer.subjectId,
+            action: "project.member_removed",
+            changedFields: ["role"],
+            previousRole: "maintainer",
+            createdAt: now,
+          },
+        );
+        assert.equal(removed.status, "updated");
+        releaseWrite();
+        await assert.rejects(pending);
+        await verify();
+      },
+    );
 
     test("rechecks active subject status inside the member transaction", async () => {
-      await reset();
-      const projects = new ProjectRepositoryImpl(
-        () => pool,
-        async () => true,
-      );
+      const { projects } = await reset();
       await pool.query(
         "update subjects set status = 'disabled' where subject_id = $1",
         [maintainer.subjectId],
@@ -365,7 +318,7 @@ describe.skipIf(!databaseUrl)(
       const now = new Date().toISOString();
       const added = await projects.addProjectMember(
         {
-          projectId,
+          projectId: pid,
           subjectId: maintainer.subjectId,
           role: "viewer",
           createdAt: now,
@@ -373,7 +326,7 @@ describe.skipIf(!databaseUrl)(
         },
         1,
         {
-          projectId,
+          projectId: pid,
           actorSubjectId: owner.subjectId,
           targetSubjectId: maintainer.subjectId,
           action: "project.member_added",
@@ -384,14 +337,14 @@ describe.skipIf(!databaseUrl)(
       );
       assert.equal(added.status, "subject_not_found");
       assert.equal(
-        await projects.findProjectRole(projectId, maintainer.subjectId),
+        await projects.findProjectRole(pid, maintainer.subjectId),
         null,
       );
       assert.equal(
-        (await projects.listProjectAuditLogs(projectId, 100)).filter(
-          (audit) =>
-            audit.action === "project.member_added" &&
-            audit.targetSubjectId === maintainer.subjectId,
+        (await projects.listProjectAuditLogs(pid, 100)).filter(
+          (a) =>
+            a.action === "project.member_added" &&
+            a.targetSubjectId === maintainer.subjectId,
         ).length,
         0,
       );
@@ -401,36 +354,28 @@ describe.skipIf(!databaseUrl)(
       const { projects } = await reset();
       await pool.query(
         "update projects set created_by_subject_id = $2 where project_id = $1",
-        [projectId, admin.subjectId],
+        [pid, admin.subjectId],
       );
-      let projectSequence = 0;
-      const service = new ProjectManagementService(
-        projects,
-        () => new Date(),
-        () => `subject_project_${++projectSequence}`,
-        { maxActiveProjects: 1, adminQuotaExempt: false },
-      );
+      let pSeq = 0;
+      const service = new ProjectManagementService(projects, {
+        now: () => new Date(),
+        createProjectId: () => `subject_project_${++pSeq}`,
+        limits: { maxActiveProjects: 1, adminQuotaExempt: false },
+      });
       const results = await Promise.allSettled([
         service.create(owner, { name: "First", description: "" }),
         service.create(owner, { name: "Second", description: "" }),
       ]);
-      assert.equal(
-        results.filter((result) => result.status === "fulfilled").length,
-        1,
-      );
-      const rejected = results.find(
-        (result) => result.status === "rejected",
+      assert.equal(okCount(results), 1);
+      const rej = results.find(
+        (r) => r.status === "rejected",
       ) as PromiseRejectedResult;
-      assert.ok(rejected.reason instanceof ClientManagementError);
-      assert.equal(rejected.reason.code, "project_quota_exceeded");
+      assert.ok(rej.reason instanceof ClientManagementError);
+      assert.equal(rej.reason.code, "project_quota_exceeded");
       assert.equal(
-        Number(
-          (
-            await pool.query(
-              "select count(*)::int as count from projects where created_by_subject_id = $1 and status = 'active'",
-              [owner.subjectId],
-            )
-          ).rows[0]?.["count"],
+        await countQuery(
+          "select count(*)::int as count from projects where created_by_subject_id = $1 and status = 'active'",
+          [owner.subjectId],
         ),
         1,
       );
@@ -438,46 +383,34 @@ describe.skipIf(!databaseUrl)(
 
     test("enforces subject client quota across concurrent projects", async () => {
       const { repository, projects } = await reset();
-      const secondProjectId = "pg_project_second";
+      const pid2 = "pg_project_second";
       await pool.query(
-        `insert into projects (project_id, name, created_by_subject_id)
-             values ($1, 'Second project', $2)`,
-        [secondProjectId, owner.subjectId],
+        "insert into projects (project_id, name, created_by_subject_id) values ($1, 'Second project', $2)",
+        [pid2, owner.subjectId],
       );
-      await pool.query(
-        `insert into project_members (project_id, subject_id, role)
-             values ($1, $2, 'owner')`,
-        [secondProjectId, owner.subjectId],
-      );
+      await insertMember(pid2, owner.subjectId, "owner");
       const service = new ClientManagementService(
         repository,
         new ProjectAccessService(projects),
         "test",
         {
-          createClientId: () => `subject_client_${++sequence}`,
+          createClientId: () => `subject_client_${++seq}`,
           maxClientsPerProject: 10,
           maxClientsPerSubject: 1,
           adminQuotaExempt: false,
         },
       );
       const results = await Promise.allSettled([
-        service.create(owner, projectId, input),
-        service.create(owner, secondProjectId, input),
+        service.create(owner, pid, input),
+        service.create(owner, pid2, input),
       ]);
+      assert.equal(okCount(results), 1);
       assert.equal(
-        results.filter((result) => result.status === "fulfilled").length,
-        1,
-      );
-      assert.equal(
-        Number(
-          (
-            await pool.query(
-              `select count(*)::int as count from oidc_clients c
-                   join projects p on p.project_id = c.project_id
-                   where p.created_by_subject_id = $1 and c.lifecycle_status <> 'disabled'`,
-              [owner.subjectId],
-            )
-          ).rows[0]?.["count"],
+        await countQuery(
+          `select count(*)::int as count from oidc_clients c
+           join projects p on p.project_id = c.project_id
+           where p.created_by_subject_id = $1 and c.lifecycle_status <> 'disabled'`,
+          [owner.subjectId],
         ),
         1,
       );
@@ -485,159 +418,116 @@ describe.skipIf(!databaseUrl)(
 
     test("initializes the fresh schema and partial index", async () => {
       await reset();
-      const index = await pool.query(
-        `select indexdef from pg_indexes
-           where schemaname = 'public' and indexname = 'uq_oidc_client_revisions_open'`,
+      const idx = await pool.query(
+        "select indexdef from pg_indexes where schemaname = 'public' and indexname = 'uq_oidc_client_revisions_open'",
       );
-      assert.equal(index.rowCount, 1);
-      assert.match(String(index.rows[0]?.["indexdef"]), /draft.*pending/);
+      assert.equal(idx.rowCount, 1);
+      assert.match(String(idx.rows[0]?.["indexdef"]), /draft.*pending/);
     });
 
     test("activates concurrent revision saves with latest winner", async () => {
       const { repository, service } = await reset();
       const active = await createActive(service);
       await Promise.allSettled([
-        service.saveRevision(owner, projectId, active.clientId, {
+        service.saveRevision(owner, pid, active.clientId, {
           redirectUris: ["http://localhost:3002/first"],
         }),
-        service.saveRevision(owner, projectId, active.clientId, {
+        service.saveRevision(owner, pid, active.clientId, {
           redirectUris: ["http://localhost:3002/second"],
         }),
       ]);
-      const current = await repository.findManagedOidcClient(active.clientId);
-      assert.equal(current?.client.lifecycleStatus, "active");
-      assert.ok(current?.activeRevision);
-      assert.equal(current?.proposedRevision, null);
+      const cur = await repository.findManagedOidcClient(active.clientId);
+      assert.equal(cur?.client.lifecycleStatus, "active");
+      assert.ok(cur?.activeRevision);
+      assert.equal(cur?.proposedRevision, null);
     });
 
     test("keeps revision save and disable atomic when racing", async () => {
       const { repository, service } = await reset();
       const active = await createActive(service);
       const results = await Promise.allSettled([
-        service.saveRevision(owner, projectId, active.clientId, {
+        service.saveRevision(owner, pid, active.clientId, {
           redirectUris: ["http://localhost:3002/race"],
         }),
-        service.disable(owner, projectId, active.clientId, {
+        service.disable(owner, pid, active.clientId, {
           clientVersion: active.clientVersion,
         }),
       ]);
-      assert.ok(
-        results.filter((result) => result.status === "fulfilled").length >= 1,
-      );
-      const current = await repository.findManagedOidcClient(active.clientId);
-      assert.ok(current);
-      assert.equal(current?.proposedRevision, null);
+      assert.ok(okCount(results) >= 1);
+      const cur = await repository.findManagedOidcClient(active.clientId);
+      assert.ok(cur);
+      assert.equal(cur.proposedRevision, null);
     });
 
     test("serializes secret rotation and isolates client authorization revocation", async () => {
       const { repository, service } = await reset();
-      const created = await service.create(owner, projectId, webInput);
+      const { client } = await service.create(owner, pid, webInput);
+      const cid = client.clientId;
       const attempts = await Promise.allSettled([
-        service.rotateSecret(owner, projectId, created.client.clientId, {
-          clientVersion: created.client.clientVersion,
+        service.rotateSecret(owner, pid, cid, {
+          clientVersion: client.clientVersion,
           gracePeriodSeconds: 60,
         }),
-        service.rotateSecret(owner, projectId, created.client.clientId, {
-          clientVersion: created.client.clientVersion,
+        service.rotateSecret(owner, pid, cid, {
+          clientVersion: client.clientVersion,
           gracePeriodSeconds: 60,
         }),
       ]);
-      assert.equal(
-        attempts.filter((result) => result.status === "fulfilled").length,
-        1,
-      );
-      const current = await service.get(
+      assert.equal(okCount(attempts), 1);
+      const cur = await service.get(owner, pid, cid);
+      assert.equal(cur.secrets.filter((s) => s.status !== "revoked").length, 2);
+      const retiring = cur.secrets.find((s) => s.status === "retiring")!;
+      const afterRevoke = await service.revokeSecret(
         owner,
-        projectId,
-        created.client.clientId,
-      );
-      assert.equal(
-        current.secrets.filter((secret) => secret.status !== "revoked").length,
-        2,
-      );
-      const retiring = current.secrets.find(
-        (secret) => secret.status === "retiring",
-      )!;
-      const afterSecretRevoke = await service.revokeSecret(
-        owner,
-        projectId,
-        created.client.clientId,
+        pid,
+        cid,
         retiring.secretId,
-        {
-          clientVersion: current.clientVersion,
-          secretVersion: retiring.version,
-        },
+        { clientVersion: cur.clientVersion, secretVersion: retiring.version },
       );
       await pool.query(
         `insert into oidc_artifacts (id, kind, client_id_hash, payload, created_at)
-             values ('Grant:owned', 'Grant', $1, '{}'::jsonb, now()),
-                    ('Grant:other', 'Grant', 'other-client', '{}'::jsonb, now()),
-                    ('Session:owned', 'Session', $1, '{}'::jsonb, now())`,
-        [clientHash(created.client.clientId)],
+         values ('Grant:owned', 'Grant', $1, '{}'::jsonb, now()),
+                ('Grant:other', 'Grant', 'other-client', '{}'::jsonb, now()),
+                ('Session:owned', 'Session', $1, '{}'::jsonb, now())`,
+        [clientHash(cid)],
       );
-      const revoked = await service.revokeAuthorizations(
-        owner,
-        projectId,
-        created.client.clientId,
-        { clientVersion: afterSecretRevoke.clientVersion },
-      );
+      const revoked = await service.revokeAuthorizations(owner, pid, cid, {
+        clientVersion: afterRevoke.clientVersion,
+      });
       assert.equal(
-        Number(
-          (
-            await pool.query(
-              "select count(*)::int as count from oidc_artifacts where id = 'Grant:owned'",
-            )
-          ).rows[0]?.["count"],
+        await countQuery(
+          "select count(*)::int as count from oidc_artifacts where id = 'Grant:owned'",
         ),
         0,
       );
       assert.equal(
-        Number(
-          (
-            await pool.query(
-              "select count(*)::int as count from oidc_artifacts where id in ('Grant:other', 'Session:owned')",
-            )
-          ).rows[0]?.["count"],
+        await countQuery(
+          "select count(*)::int as count from oidc_artifacts where id in ('Grant:other', 'Session:owned')",
         ),
         2,
       );
-      const disabled = await service.disable(
-        owner,
-        projectId,
-        created.client.clientId,
-        {
-          clientVersion: revoked.clientVersion,
-        },
-      );
+      const disabled = await service.disable(owner, pid, cid, {
+        clientVersion: revoked.clientVersion,
+      });
       assert.equal(disabled.lifecycleStatus, "disabled");
-      assert.ok(
-        disabled.secrets.every((secret) => secret.status === "revoked"),
-      );
-      assert.equal(
-        await repository.findOidcClient(created.client.clientId),
-        null,
-      );
+      assert.ok(disabled.secrets.every((s) => s.status === "revoked"));
+      assert.equal(await repository.findOidcClient(cid), null);
     });
 
     test("uses PostgreSQL time for rotation creation and grace expiry", async () => {
       const { service } = await reset(
         () => new Date("2020-01-01T00:00:00.000Z"),
       );
-      const created = await service.create(owner, projectId, webInput);
+      const { client } = await service.create(owner, pid, webInput);
       const before = Date.now();
-      const rotated = await service.rotateSecret(
-        owner,
-        projectId,
-        created.client.clientId,
-        {
-          clientVersion: created.client.clientVersion,
-          gracePeriodSeconds: 60,
-        },
-      );
+      const rotated = await service.rotateSecret(owner, pid, client.clientId, {
+        clientVersion: client.clientVersion,
+        gracePeriodSeconds: 60,
+      });
       const createdAt = new Date(rotated.secret.createdAt).getTime();
       assert.ok(createdAt >= before - 2_000 && createdAt <= Date.now() + 2_000);
       const retiring = rotated.client.secrets.find(
-        (secret) => secret.status === "retiring",
+        (s) => s.status === "retiring",
       );
       assert.ok(retiring?.expiresAt);
       assert.ok(
@@ -648,35 +538,20 @@ describe.skipIf(!databaseUrl)(
 
     test("stacks successive approved revisions", async () => {
       const { service } = await reset();
-      const active = await createActive(service);
-      const second = await service.saveRevision(
-        owner,
-        projectId,
-        active.clientId,
-        {
-          scopeWhitelist: ["openid", "email"],
-        },
-      );
-      assert.equal(second.proposedRevision, null);
-      const third = await service.saveRevision(
-        owner,
-        projectId,
-        active.clientId,
-        {
-          scopeWhitelist: ["openid", "profile", "email"],
-        },
-      );
-      assert.equal(third.activeRevision?.revisionNumber, 3);
-      const fourth = await service.saveRevision(
-        owner,
-        projectId,
-        active.clientId,
-        {
-          redirectUris: ["http://localhost:3002/fourth"],
-        },
-      );
-      assert.equal(fourth.activeRevision?.revisionNumber, 4);
-      assert.deepEqual(fourth.activeRevision?.scopeWhitelist, [
+      const { clientId: cid } = await createActive(service);
+      const s2 = await service.saveRevision(owner, pid, cid, {
+        scopeWhitelist: ["openid", "email"],
+      });
+      assert.equal(s2.proposedRevision, null);
+      const s3 = await service.saveRevision(owner, pid, cid, {
+        scopeWhitelist: ["openid", "profile", "email"],
+      });
+      assert.equal(s3.activeRevision?.revisionNumber, 3);
+      const s4 = await service.saveRevision(owner, pid, cid, {
+        redirectUris: ["http://localhost:3002/fourth"],
+      });
+      assert.equal(s4.activeRevision?.revisionNumber, 4);
+      assert.deepEqual(s4.activeRevision?.scopeWhitelist, [
         "openid",
         "profile",
         "email",
@@ -685,40 +560,37 @@ describe.skipIf(!databaseUrl)(
 
     test("rolls back revision activation when audit insertion fails", async () => {
       const { repository, service } = await reset();
-      const active = await createActive(service);
-      const timestamp = new Date().toISOString();
+      const { clientId: cid } = await createActive(service);
+      const now = new Date().toISOString();
       const invalidAudit = {
-        clientId: active.clientId,
+        clientId: cid,
         actorSubjectId: admin.subjectId,
         action: "revision.activated",
         changedFields: [1n] as unknown as string[],
-        createdAt: timestamp,
+        createdAt: now,
       } satisfies OidcClientAuditRecord;
       await assert.rejects(() =>
         repository.saveOidcClientRevision(
-          active.clientId,
+          cid,
           {
             revisionId: 0,
-            clientId: active.clientId,
+            clientId: cid,
             revisionNumber: 2,
             status: "approved",
             redirectUris: ["http://localhost:3002/rollback"],
             postLogoutRedirectUris: [],
             scopeWhitelist: ["openid"],
-            createdAt: timestamp,
-            updatedAt: timestamp,
+            createdAt: now,
+            updatedAt: now,
             version: 1,
           },
-          null,
-          null,
           [invalidAudit],
-          undefined,
-          { actor: admin, projectId, action: "write_client" },
+          { actor: admin, projectId: pid, action: "write_client" },
         ),
       );
-      const current = await repository.findManagedOidcClient(active.clientId);
-      assert.equal(current?.activeRevision?.revisionNumber, 1);
-      assert.equal(current?.proposedRevision, null);
+      const cur = await repository.findManagedOidcClient(cid);
+      assert.equal(cur?.activeRevision?.revisionNumber, 1);
+      assert.equal(cur?.proposedRevision, null);
     });
 
     test("serializes project member roles and preserves an owner", async () => {
@@ -727,7 +599,7 @@ describe.skipIf(!databaseUrl)(
       const audit = (
         action: ProjectAuditRecord["action"],
       ): ProjectAuditRecord => ({
-        projectId,
+        projectId: pid,
         actorSubjectId: owner.subjectId,
         action,
         changedFields: ["role"],
@@ -735,7 +607,7 @@ describe.skipIf(!databaseUrl)(
       });
       const added = await projects.addProjectMember(
         {
-          projectId,
+          projectId: pid,
           subjectId: admin.subjectId,
           role: "maintainer",
           createdAt: now,
@@ -745,48 +617,42 @@ describe.skipIf(!databaseUrl)(
         audit("project.member_added"),
       );
       assert.equal(added.status, "updated");
-      const version = added.status === "updated" ? added.project.version : 0;
+      const v = added.status === "updated" ? added.project.version : 0;
       const concurrent = await Promise.all([
         projects.updateProjectMemberRole(
-          projectId,
+          pid,
           admin.subjectId,
           "viewer",
-          version,
+          v,
           now,
           audit("project.member_role_changed"),
         ),
         projects.updateProjectMemberRole(
-          projectId,
+          pid,
           admin.subjectId,
           "owner",
-          version,
+          v,
           now,
           audit("project.member_role_changed"),
         ),
       ]);
-      assert.equal(
-        concurrent.filter((result) => result.status === "updated").length,
-        1,
-      );
-      const current = (await projects.findProject(projectId))!;
-      const memberRole = await projects.findProjectRole(
-        projectId,
-        admin.subjectId,
-      );
+      assert.equal(concurrent.filter((r) => r.status === "updated").length, 1);
+      const cur = (await projects.findProject(pid))!;
+      const role = await projects.findProjectRole(pid, admin.subjectId);
       const removal = await projects.removeProjectMember(
-        projectId,
+        pid,
         owner.subjectId,
-        current.version,
+        cur.version,
         now,
         audit("project.member_removed"),
       );
       assert.equal(
         removal.status,
-        memberRole === "owner" ? "updated" : "last_owner_required",
+        role === "owner" ? "updated" : "last_owner_required",
       );
       assert.ok(
-        (await projects.listProjectMembers(projectId)).some(
-          (member) => member.role === "owner",
+        (await projects.listProjectMembers(pid)).some(
+          (m) => m.role === "owner",
         ),
       );
     });

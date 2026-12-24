@@ -5,51 +5,20 @@ import {
   ensureArtifactCleanupJob,
   ArtifactCleanupConfigurationError,
 } from "../src/persistence/artifact-cleanup.scheduler.js";
+import { FakePool } from "./oidc-op.helpers.js";
 
-type QueryResult = {
-  rowCount?: number;
-  rows?: Record<string, unknown>[];
-};
-
-class FakePool {
-  readonly calls: Array<{ sql: string; values: unknown[] | undefined }> = [];
-
-  constructor(
-    private readonly responder: (
-      sql: string,
-      values: unknown[] | undefined,
-    ) => QueryResult,
-  ) {}
-
-  async query(sql: string, values?: unknown[]) {
-    this.calls.push({ sql, values });
-    const result = this.responder(sql, values);
-    return {
-      rowCount: result.rowCount ?? (result.rows ? result.rows.length : 0),
-      rows: result.rows ?? [],
-    };
-  }
-}
+const jobConfig = { schedule: "*/5 * * * *", batchSize: 5000 };
 
 test("ensureArtifactCleanupJob creates cron job when missing", async () => {
   const pool = new FakePool((sql) => {
     if (sql.includes("pg_extension")) {
       return { rowCount: 1, rows: [{ extname: "pg_cron" }] };
     }
-    if (sql.includes("from cron.job")) {
-      return { rowCount: 0, rows: [] };
-    }
-    return { rowCount: 1, rows: [] };
+    return { rowCount: sql.includes("from cron.job") ? 0 : 1, rows: [] };
   });
+  await ensureArtifactCleanupJob(pool as unknown as Pool, jobConfig);
 
-  await ensureArtifactCleanupJob(pool as unknown as Pool, {
-    schedule: "*/5 * * * *",
-    batchSize: 5000,
-  });
-
-  const scheduleCall = pool.calls.find((call) =>
-    call.sql.includes("cron.schedule"),
-  );
+  const scheduleCall = pool.calls.find((c) => c.sql.includes("cron.schedule"));
   assert.ok(scheduleCall);
   assert.equal(scheduleCall.values?.[0], "oidc_artifacts_expired_cleanup");
   assert.equal(scheduleCall.values?.[1], "*/5 * * * *");
@@ -77,63 +46,47 @@ test("ensureArtifactCleanupJob is idempotent when schedule and command match", a
     }
     return { rowCount: 1, rows: [] };
   });
-
-  await ensureArtifactCleanupJob(pool as unknown as Pool, {
-    schedule: "*/5 * * * *",
-    batchSize: 5000,
-  });
+  await ensureArtifactCleanupJob(pool as unknown as Pool, jobConfig);
 
   assert.equal(
-    pool.calls.some((call) => call.sql.includes("cron.unschedule")),
+    pool.calls.some((c) => c.sql.includes("cron.unschedule")),
     false,
   );
   assert.equal(
-    pool.calls.some((call) => call.sql.includes("cron.schedule")),
+    pool.calls.some((c) => c.sql.includes("cron.schedule")),
     false,
   );
 });
 
-test("ensureArtifactCleanupJob degrades when pg_cron extension is unavailable", async () => {
-  const pool = new FakePool((sql) => {
-    if (sql.includes("pg_extension")) {
-      return { rowCount: 0, rows: [] };
-    }
-    return { rowCount: 1, rows: [] };
-  });
-
-  await ensureArtifactCleanupJob(pool as unknown as Pool, {
-    schedule: "*/5 * * * *",
-    batchSize: 5000,
-  });
-
+test.each<
+  [
+    string,
+    (sql: string) => { rowCount?: number; rows?: Record<string, unknown>[] },
+  ]
+>([
+  [
+    "pg_cron extension is unavailable",
+    (sql) => ({ rowCount: sql.includes("pg_extension") ? 0 : 1, rows: [] }),
+  ],
+  [
+    "create extension fails",
+    (sql) => {
+      if (sql.includes("create extension"))
+        throw new Error("permission denied");
+      return { rowCount: 1, rows: [] };
+    },
+  ],
+])("ensureArtifactCleanupJob degrades when %s", async (_label, responder) => {
+  const pool = new FakePool(responder);
+  await ensureArtifactCleanupJob(pool as unknown as Pool, jobConfig);
   assert.equal(
-    pool.calls.some((call) => call.sql.includes("cron.schedule")),
-    false,
-  );
-});
-
-test("ensureArtifactCleanupJob degrades when create extension fails", async () => {
-  const pool = new FakePool((sql) => {
-    if (sql.includes("create extension")) {
-      throw new Error("permission denied");
-    }
-    return { rowCount: 1, rows: [] };
-  });
-
-  await ensureArtifactCleanupJob(pool as unknown as Pool, {
-    schedule: "*/5 * * * *",
-    batchSize: 5000,
-  });
-
-  assert.equal(
-    pool.calls.some((call) => call.sql.includes("cron.schedule")),
+    pool.calls.some((c) => c.sql.includes("cron.schedule")),
     false,
   );
 });
 
 test("ensureArtifactCleanupJob rejects invalid batch size", async () => {
   const pool = new FakePool(() => ({ rowCount: 1, rows: [] }));
-
   await assert.rejects(
     () =>
       ensureArtifactCleanupJob(pool as unknown as Pool, {

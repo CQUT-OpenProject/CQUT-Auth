@@ -1,37 +1,38 @@
-import React, { useState, useEffect } from "react";
-import { Modal, Button, Alert, Space, Typography, message, theme } from "antd";
+import React, { useEffect, useState } from "react";
+import {
+  Alert,
+  App as AntdApp,
+  Button,
+  Modal,
+  Space,
+  theme,
+  Typography,
+} from "antd";
 import { CopyOutlined } from "@ant-design/icons";
 
 const { Text, Paragraph } = Typography;
 
-interface OneTimeSecretModalProps {
+export const OneTimeSecretModal: React.FC<{
   secret: string | null;
   clientId: string | null;
   onClose: () => void;
-}
-
-export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
-  secret,
-  clientId,
-  onClose,
-}) => {
+}> = ({ secret, clientId, onClose }) => {
+  const { message } = AntdApp.useApp();
   const { token } = theme.useToken();
   const [localSecret, setLocalSecret] = useState<string | null>(null);
 
-  // Sync to local state when opened, and clear immediately upon close or unmount
   useEffect(() => {
-    if (secret) {
-      setLocalSecret(secret);
-    }
-    return () => {
-      setLocalSecret(null);
-    };
+    if (secret) setLocalSecret(secret);
+    return () => setLocalSecret(null);
   }, [secret]);
 
-  const handleCopy = () => {
-    if (localSecret) {
-      void navigator.clipboard.writeText(localSecret);
-      message.success("Secret 已复制到剪贴板！");
+  const handleCopy = async () => {
+    if (!localSecret) return;
+    try {
+      await navigator.clipboard.writeText(localSecret);
+      message.success("已复制客户端密钥");
+    } catch {
+      message.error("无法访问剪贴板，请手动复制密钥。");
     }
   };
 
@@ -42,30 +43,30 @@ export const OneTimeSecretModal: React.FC<OneTimeSecretModalProps> = ({
 
   return (
     <Modal
-      title="请保存您的 Client Secret"
-      open={!!secret}
+      title="保存客户端密钥"
+      open={Boolean(secret)}
       onCancel={handleClose}
       footer={[
         <Button
           key="copy"
           type="dashed"
           icon={<CopyOutlined />}
-          onClick={handleCopy}
+          onClick={() => void handleCopy()}
         >
-          复制 Secret
+          复制密钥
         </Button>,
         <Button key="close" type="primary" onClick={handleClose}>
           我已安全保存
         </Button>,
       ]}
       destroyOnHidden
-      maskClosable={false}
+      mask={{ closable: false }}
       keyboard={false}
     >
-      <Space direction="vertical" style={{ width: "100%" }} size="middle">
+      <Space orientation="vertical" style={{ width: "100%" }} size="medium">
         <Alert
-          message="警告"
-          description="该 Client Secret 仅在此处展示一次。关闭此对话框后，服务端和客户端均无法再次恢复或显示此 Secret 明文。请立即将其复制并安全保存。"
+          title="密钥仅显示一次"
+          description="关闭后无法再次查看。请先复制密钥并妥善保存。"
           type="warning"
           showIcon
         />

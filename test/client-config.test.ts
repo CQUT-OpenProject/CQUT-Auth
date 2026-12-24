@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "vite-plus/test";
 import { readConfig } from "../src/config.js";
 import { createClientSecretDigest } from "../src/crypto.js";
@@ -10,30 +7,39 @@ import {
   loadOidcClientsFromConfig,
 } from "../src/oidc/client-config.js";
 import { createPersistence } from "../src/persistence/persistence.js";
+import { writeClientsConfigFile } from "./oidc-op.helpers.js";
 
-async function writeClientsConfig(document: object) {
-  const directory = mkdtempSync(join(tmpdir(), "oidc-client-config-"));
-  const filePath = join(directory, "oidc-clients.json");
-  writeFileSync(filePath, `${JSON.stringify(document, null, 2)}\n`, "utf8");
-  return filePath;
-}
+let cachedDigest: Promise<string> | undefined;
+const digest = () =>
+  (cachedDigest ??= createClientSecretDigest("test-client-secret"));
+
+const writeConfig = (clients: object[]) =>
+  writeClientsConfigFile({ clients }, "oidc-client-config-");
+
+const load = (clients: object[], appEnv = "test") =>
+  loadOidcClientsFromConfig({
+    appEnv,
+    oidcClientsConfigPath: writeConfig(clients),
+  });
+
+const baseWeb = async (extra: Record<string, unknown> = {}) => ({
+  clientId: "site-a",
+  clientSecretDigest: await digest(),
+  redirectUris: ["http://localhost:3002/callback"],
+  postLogoutRedirectUris: ["http://localhost:3002/logout"],
+  ...extra,
+});
+
+const basePublic = (extra: Record<string, unknown> = {}) => ({
+  clientId: "public-site",
+  tokenEndpointAuthMethod: "none",
+  redirectUris: ["http://localhost:3002/callback"],
+  postLogoutRedirectUris: ["http://localhost:3002/logout"],
+  ...extra,
+});
 
 test("loadOidcClientsFromConfig applies defaults for minimal client config", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "site-a",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
-      },
-    ],
-  });
-  const clients = await loadOidcClientsFromConfig({
-    appEnv: "test",
-    oidcClientsConfigPath: filePath,
-  });
+  const clients = await load([await baseWeb()]);
   assert.equal(clients.length, 1);
   assert.equal(clients[0]?.clientId, "site-a");
   assert.equal(clients[0]?.tokenEndpointAuthMethod, "client_secret_basic");
@@ -50,20 +56,7 @@ test("loadOidcClientsFromConfig applies defaults for minimal client config", asy
 });
 
 test("loadOidcClientsFromConfig applies safer defaults for public client config", async () => {
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "public-site",
-        tokenEndpointAuthMethod: "none",
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
-      },
-    ],
-  });
-  const clients = await loadOidcClientsFromConfig({
-    appEnv: "test",
-    oidcClientsConfigPath: filePath,
-  });
+  const clients = await load([basePublic()]);
   assert.equal(clients.length, 1);
   assert.equal(clients[0]?.tokenEndpointAuthMethod, "none");
   assert.deepEqual(clients[0]?.grantTypes, ["authorization_code"]);
@@ -73,94 +66,75 @@ test("loadOidcClientsFromConfig applies safer defaults for public client config"
 });
 
 test("loadOidcClientsFromConfig allows disabling PKCE for web clients", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "legacy-web",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
-        requirePkce: false,
-      },
-    ],
-  });
-  const clients = await loadOidcClientsFromConfig({
-    appEnv: "test",
-    oidcClientsConfigPath: filePath,
-  });
+  const clients = await load([
+    await baseWeb({ clientId: "legacy-web", requirePkce: false }),
+  ]);
   assert.equal(clients.length, 1);
   assert.equal(clients[0]?.clientType, "web");
   assert.equal(clients[0]?.requirePkce, false);
 });
 
-test("loadOidcClientsFromConfig rejects disabling PKCE for SPA clients", async () => {
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "public-site",
-        tokenEndpointAuthMethod: "none",
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
-        requirePkce: false,
-      },
-    ],
-  });
-  await assert.rejects(
-    () =>
-      loadOidcClientsFromConfig({
-        appEnv: "test",
-        oidcClientsConfigPath: filePath,
-      }),
+test.each<[string, () => Promise<object[]>, RegExp, string?]>([
+  [
+    "rejects disabling PKCE for SPA clients",
+    async () => [basePublic({ requirePkce: false })],
     /SPA clients must keep PKCE enabled/,
-  );
-});
-
-test("loadOidcClientsFromConfig rejects refresh tokens for SPA clients", async () => {
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "public-site",
-        tokenEndpointAuthMethod: "none",
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
+  ],
+  [
+    "rejects refresh tokens for SPA clients",
+    async () => [
+      basePublic({
         grantTypes: ["authorization_code", "refresh_token"],
         scopeWhitelist: ["openid", "profile", "offline_access"],
-      },
-    ],
-  });
-  await assert.rejects(
-    () =>
-      loadOidcClientsFromConfig({
-        appEnv: "test",
-        oidcClientsConfigPath: filePath,
       }),
+    ],
     /SPA clients cannot request offline_access/,
-  );
-});
-
-test("loadOidcClientsFromConfig rejects SPA refresh tokens even when legacy confirmation is present", async () => {
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "public-site",
-        tokenEndpointAuthMethod: "none",
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
+  ],
+  [
+    "rejects SPA refresh tokens even when legacy confirmation is present",
+    async () => [
+      basePublic({
         grantTypes: ["authorization_code", "refresh_token"],
         scopeWhitelist: ["openid", "profile", "offline_access"],
         allowRefreshTokenForPublicClient: true,
-      },
-    ],
-  });
-  await assert.rejects(
-    () =>
-      loadOidcClientsFromConfig({
-        appEnv: "test",
-        oidcClientsConfigPath: filePath,
       }),
+    ],
     /SPA clients cannot request offline_access/,
-  );
+  ],
+  [
+    "requires the openid scope",
+    async () => [
+      await baseWeb({
+        clientId: "site-without-openid",
+        scopeWhitelist: ["profile"],
+      }),
+    ],
+    /scopeWhitelist must include openid/,
+  ],
+  [
+    "rejects duplicate clientId",
+    async () => [
+      await baseWeb(),
+      await baseWeb({
+        redirectUris: ["http://localhost:3003/callback"],
+        postLogoutRedirectUris: ["http://localhost:3003/logout"],
+      }),
+    ],
+    /duplicate oidc client clientId/,
+  ],
+  [
+    "rejects non-https redirect outside test",
+    async () => [
+      await baseWeb({
+        postLogoutRedirectUris: ["https://site-a.example.com/logout"],
+      }),
+    ],
+    /redirectUris must use https:\/\//,
+    "production",
+  ],
+])("loadOidcClientsFromConfig %s", async (_label, build, pattern, appEnv) => {
+  const clients = await build();
+  await assert.rejects(() => load(clients, appEnv), pattern);
 });
 
 test("loadOidcClientsFromConfig allows missing or empty bootstrap config", async () => {
@@ -171,146 +145,56 @@ test("loadOidcClientsFromConfig allows missing or empty bootstrap config", async
     }),
     [],
   );
-  const filePath = await writeClientsConfig({ clients: [] });
-  assert.deepEqual(
-    await loadOidcClientsFromConfig({
-      appEnv: "test",
-      oidcClientsConfigPath: filePath,
-    }),
-    [],
-  );
-});
-
-test("loadOidcClientsFromConfig requires the openid scope", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "site-without-openid",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3002/callback"],
-        scopeWhitelist: ["profile"],
-      },
-    ],
-  });
-  await assert.rejects(
-    () =>
-      loadOidcClientsFromConfig({
-        appEnv: "test",
-        oidcClientsConfigPath: filePath,
-      }),
-    /scopeWhitelist must include openid/,
-  );
-});
-
-test("loadOidcClientsFromConfig rejects duplicate clientId", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "site-a",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
-      },
-      {
-        clientId: "site-a",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3003/callback"],
-        postLogoutRedirectUris: ["http://localhost:3003/logout"],
-      },
-    ],
-  });
-  await assert.rejects(
-    () =>
-      loadOidcClientsFromConfig({
-        appEnv: "test",
-        oidcClientsConfigPath: filePath,
-      }),
-    /duplicate oidc client clientId/,
-  );
-});
-
-test("loadOidcClientsFromConfig rejects non-https redirect outside test", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "site-a",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["https://site-a.example.com/logout"],
-      },
-    ],
-  });
-  await assert.rejects(
-    () =>
-      loadOidcClientsFromConfig({
-        appEnv: "production",
-        oidcClientsConfigPath: filePath,
-      }),
-    /redirectUris must use https:\/\//,
-  );
+  assert.deepEqual(await load([]), []);
 });
 
 test("initializeOidcClientsFromConfig inserts configured client records", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "site-a",
-        clientSecretDigest: digest,
-        redirectUris: ["http://localhost:3002/callback"],
-        postLogoutRedirectUris: ["http://localhost:3002/logout"],
-      },
-    ],
-  });
   const config = readConfig({
     APP_ENV: "test",
     OIDC_KEY_ENCRYPTION_SECRET: "test-oidc-key-secret",
     OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-oidc-artifact-secret",
-    OIDC_CLIENTS_CONFIG_PATH: filePath,
+    OIDC_CLIENTS_CONFIG_PATH: writeConfig([await baseWeb()]),
     OIDC_ARTIFACT_CLEANUP_ENABLED: "true",
   });
   const modules = await createPersistence(config);
-  await initializeOidcClientsFromConfig(modules.clients, config);
-  const activeClients = await modules.clients.listActiveOidcClients();
-  assert.equal(activeClients.length, 1);
-  assert.equal(activeClients[0]?.clientId, "site-a");
-  assert.equal(activeClients[0]?.allowRefreshTokenForPublicClient, false);
-  await modules.runtime.close();
+  try {
+    await initializeOidcClientsFromConfig(modules.clients, config);
+    const activeClients = await modules.clients.listActiveOidcClients();
+    assert.equal(activeClients.length, 1);
+    assert.equal(activeClients[0]?.clientId, "site-a");
+    assert.equal(activeClients[0]?.allowRefreshTokenForPublicClient, false);
+  } finally {
+    await modules.runtime.close();
+  }
 });
 
 test("client config initialization skips file access and never overwrites a non-empty store", async () => {
-  const digest = await createClientSecretDigest("test-client-secret");
-  const filePath = await writeClientsConfig({
-    clients: [
-      {
-        clientId: "site-a",
-        clientSecretDigest: digest,
-        displayName: "Original name",
-        redirectUris: ["http://localhost:3002/callback"],
-      },
-    ],
-  });
   const config = readConfig({
     APP_ENV: "test",
     OIDC_KEY_ENCRYPTION_SECRET: "test-oidc-key-secret",
     OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-oidc-artifact-secret",
-    OIDC_CLIENTS_CONFIG_PATH: filePath,
+    OIDC_CLIENTS_CONFIG_PATH: writeConfig([
+      await baseWeb({ displayName: "Original name" }),
+    ]),
   });
   const modules = await createPersistence(config);
-  const first = await initializeOidcClientsFromConfig(modules.clients, config);
-  assert.deepEqual(first, { imported: true, count: 1 });
-
-  const skipped = await initializeOidcClientsFromConfig(modules.clients, {
-    appEnv: "test",
-    oidcClientsConfigPath: "/definitely/missing/clients.json",
-  });
-  assert.deepEqual(skipped, { imported: false, count: 0 });
-  assert.equal(
-    (await modules.clients.findOidcClient("site-a"))?.displayName,
-    "Original name",
-  );
-  await modules.runtime.close();
+  try {
+    assert.deepEqual(
+      await initializeOidcClientsFromConfig(modules.clients, config),
+      { imported: true, count: 1 },
+    );
+    assert.deepEqual(
+      await initializeOidcClientsFromConfig(modules.clients, {
+        appEnv: "test",
+        oidcClientsConfigPath: "/definitely/missing/clients.json",
+      }),
+      { imported: false, count: 0 },
+    );
+    assert.equal(
+      (await modules.clients.findOidcClient("site-a"))?.displayName,
+      "Original name",
+    );
+  } finally {
+    await modules.runtime.close();
+  }
 });

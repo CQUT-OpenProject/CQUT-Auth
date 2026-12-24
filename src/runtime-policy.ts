@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { StaticConfig } from "./config.js";
+import {
+  DEFAULT_POLICY_VALUES,
+  type PolicyValues,
+  type StaticConfig,
+} from "./config.js";
 import { decryptJson, encryptJson } from "./crypto.js";
 import type { EmailSender } from "./email/email-sender.js";
 import { buildEmailSender } from "./email/runtime-email-sender.js";
@@ -9,8 +13,9 @@ import {
   type EmailSettingsView,
 } from "./email/email-settings.js";
 import { ClientManagementError } from "./management/management-error.js";
+import { requireObject } from "./management/request-body.js";
 import type {
-  AppSettingAuditRecord,
+  AppSettingAuditAction,
   AppSettingsRepository,
 } from "./persistence/contracts.js";
 import {
@@ -19,63 +24,34 @@ import {
   normalizeEmailFromAddress,
 } from "./utils.js";
 
+export type { PolicyValues };
 export const RUNTIME_POLICY_KEY = "runtime-policy";
+export const POLICY_KEYS = Object.keys(
+  DEFAULT_POLICY_VALUES,
+) as (keyof PolicyValues)[];
 
-export const POLICY_KEYS = [
-  "csrfTokenTtlSeconds",
-  "sessionTtlSeconds",
-  "sessionIdleTtlSeconds",
-  "interactionTtlSeconds",
-  "authorizationCodeTtlSeconds",
-  "accessTokenTtlSeconds",
-  "idTokenTtlSeconds",
-  "refreshTokenTtlSeconds",
-  "grantTtlSeconds",
-  "emailVerifyCodeTtlSeconds",
-  "emailVerifyResendCooldownSeconds",
-  "emailVerifyMaxAttempts",
-  "emailVerifyRateLimitSubjectMax",
-  "emailVerifyRateLimitSubjectWindowSeconds",
-  "emailVerifyRateLimitEmailMax",
-  "emailVerifyRateLimitEmailWindowSeconds",
-  "emailVerifyRateLimitDomainMax",
-  "emailVerifyRateLimitDomainWindowSeconds",
-  "emailVerifyRateLimitIpMax",
-  "emailVerifyRateLimitIpWindowSeconds",
-  "loginRateLimitMax",
-  "loginRateLimitWindowSeconds",
-  "loginFailureLimit",
-  "loginFailureWindowSeconds",
-  "tokenRateLimitMax",
-  "tokenRateLimitWindowSeconds",
-  "managementProjectMaxActivePerSubject",
-  "managementProjectCreateRateLimitSubjectMax",
-  "managementProjectCreateRateLimitIpMax",
-  "managementProjectCreateRateLimitWindowSeconds",
-  "managementProjectQuotaAdminExempt",
-  "managementClientMaxPerProject",
-  "managementClientMaxPerSubject",
-  "managementClientCreateRateLimitSubjectMax",
-  "managementClientCreateRateLimitIpMax",
-  "managementClientCreateRateLimitWindowSeconds",
-  "managementClientQuotaAdminExempt",
+const NON_NEGATIVE_KEYS = new Set<keyof PolicyValues>([
   "clientSecretDefaultGraceSeconds",
-  "clientSecretMaxGraceSeconds",
-  "clientSecretRotateRateLimitSubjectMax",
-  "clientSecretRotateRateLimitClientMax",
-  "clientSecretRotateRateLimitIpMax",
-  "clientSecretRotateRateLimitWindowSeconds",
   "clientSecretRotateMinimumIntervalSeconds",
-] as const;
+]);
+const BLOCKED_SMTP_HOSTS = new Set([
+  "169.254.169.254",
+  "0.0.0.0",
+  "255.255.255.255",
+  "metadata.google.internal",
+  "instance-data",
+  "::",
+  "[::]",
+  "fd00:ec2::254",
+  "[fd00:ec2::254]",
+]);
 
-export type PolicyValues = Pick<StaticConfig, (typeof POLICY_KEYS)[number]>;
 export type RuntimePolicy = { policy: PolicyValues; email: EmailSettings };
 export type RuntimePolicySnapshot = Readonly<{
   policy: Readonly<PolicyValues>;
   email: Readonly<EmailSettings>;
   version: number;
 }>;
-
 export type RuntimePolicyView = {
   policy: PolicyValues;
   email: EmailSettingsView;
@@ -89,6 +65,7 @@ type Store = Pick<
   AppSettingsRepository,
   "getAppSetting" | "saveAppSetting" | "listAppSettingAuditLogs"
 >;
+type Actor = { subjectId: string; sourceIp?: string };
 
 export class RuntimePolicyModule {
   private active!: RuntimePolicy;
@@ -136,30 +113,27 @@ export class RuntimePolicyModule {
   }
 
   async update(raw: unknown, actor: Actor): Promise<RuntimePolicyView> {
-    const input = object(raw, "request body");
-    const stored = await this.loadStored();
-    const current = stored?.settings ?? this.defaults;
-    const expectedVersion = nonNegativeInteger(
-      input["expectedVersion"],
-      "expectedVersion",
-    );
-    if (expectedVersion !== (stored?.version ?? 0)) conflict();
+    const { input, current, expectedVersion } = await this.loadForWrite(raw);
     const policy = parsePolicy(input["policy"]);
-    const email = mergeEmail(current.email, input["email"]);
+    const { email, secretsReplaced } = mergeEmail(
+      current.email,
+      input["email"],
+    );
     validatePolicy(policy);
     validateEmail(email);
     const next = { policy, email };
-    const updatedAt = this.now().toISOString();
-    const record = await this.save(next, expectedVersion, updatedAt, {
-      actorSubjectId: actor.subjectId,
-      action: "runtime_policy.updated",
-      changedFields: changedFields(current, next),
-      previousValues: auditValues(current),
-      newValues: auditValues(next),
-      secretsReplaced: secretChanges(input["email"]),
-      ...(actor.sourceIp ? { sourceIp: actor.sourceIp } : {}),
-      createdAt: updatedAt,
-    });
+    const record = await this.save(
+      current,
+      next,
+      expectedVersion,
+      this.now().toISOString(),
+      actor,
+      "runtime_policy.updated",
+      (["policy", "email"] as const).filter(
+        (k) => JSON.stringify(current[k]) !== JSON.stringify(next[k]),
+      ),
+      secretsReplaced,
+    );
     return this.toView(next, record.version, record.updatedAt);
   }
 
@@ -168,20 +142,12 @@ export class RuntimePolicyModule {
     actor: Actor,
     _sender?: EmailSender,
   ): Promise<RuntimePolicyView> {
-    const input = object(raw, "request body");
-    const stored = await this.loadStored();
-    const current = stored?.settings ?? this.defaults;
-    const expectedVersion = nonNegativeInteger(
-      input["expectedVersion"],
-      "expectedVersion",
-    );
-    if (expectedVersion !== (stored?.version ?? 0)) conflict();
-    // Test whatever the admin currently has in the form when the request
-    // carries a draft; otherwise fall back to the stored configuration.
+    const { input, stored, current, expectedVersion } =
+      await this.loadForWrite(raw);
     const email =
       input["email"] === undefined
         ? current.email
-        : mergeEmail(current.email, input["email"]);
+        : mergeEmail(current.email, input["email"]).email;
     validateEmail(email);
     if (email.provider === "disabled")
       invalid("email provider must be enabled", "email.provider");
@@ -198,8 +164,6 @@ export class RuntimePolicyModule {
       expiresInSeconds: current.policy.emailVerifyCodeTtlSeconds,
     });
     if (!sameEmailConfig(email, current.email)) {
-      // The draft differs from the saved settings, so the send only proves the
-      // draft works; the stored config keeps its current verification status.
       return this.toView(
         current,
         stored?.version ?? 0,
@@ -211,21 +175,37 @@ export class RuntimePolicyModule {
       ...current,
       email: { ...current.email, lastVerifiedAt: verifiedAt },
     };
-    const record = await this.save(next, expectedVersion, verifiedAt, {
-      actorSubjectId: actor.subjectId,
-      action: "runtime_policy.verified",
-      changedFields: ["email.verification"],
-      previousValues: auditValues(current),
-      newValues: auditValues(next),
-      secretsReplaced: { resendApiKey: false, smtpPassword: false },
-      ...(actor.sourceIp ? { sourceIp: actor.sourceIp } : {}),
-      createdAt: verifiedAt,
-    });
+    const record = await this.save(
+      current,
+      next,
+      expectedVersion,
+      verifiedAt,
+      actor,
+      "runtime_policy.verified",
+      ["email.verification"],
+      { resendApiKey: false, smtpPassword: false },
+    );
     return this.toView(next, record.version, record.updatedAt);
   }
 
   listAuditLogs(limit = 50) {
     return this.store.listAppSettingAuditLogs(RUNTIME_POLICY_KEY, limit);
+  }
+
+  private async loadForWrite(raw: unknown) {
+    const input = requireObject(raw, "request body");
+    const stored = await this.loadStored();
+    const expectedVersion = nonNegativeInteger(
+      input["expectedVersion"],
+      "expectedVersion",
+    );
+    if (expectedVersion !== (stored?.version ?? 0)) conflict();
+    return {
+      input,
+      stored,
+      current: stored?.settings ?? this.defaults,
+      expectedVersion,
+    };
   }
 
   private async loadStored() {
@@ -241,20 +221,30 @@ export class RuntimePolicyModule {
   }
 
   private async save(
-    settings: RuntimePolicy,
+    previous: RuntimePolicy,
+    next: RuntimePolicy,
     expectedVersion: number,
     updatedAt: string,
-    audit: Omit<
-      AppSettingAuditRecord,
-      "id" | "settingKey" | "previousVersion" | "newVersion"
-    >,
+    actor: Actor,
+    action: AppSettingAuditAction,
+    changedFields: string[],
+    secretsReplaced: Record<string, boolean>,
   ) {
     const result = await this.store.saveAppSetting({
       key: RUNTIME_POLICY_KEY,
-      valueCiphertext: await encryptJson(this.encryptionSecret, settings),
+      valueCiphertext: await encryptJson(this.encryptionSecret, next),
       expectedVersion,
       updatedAt,
-      audit,
+      audit: {
+        actorSubjectId: actor.subjectId,
+        action,
+        changedFields,
+        previousValues: auditValues(previous),
+        newValues: auditValues(next),
+        secretsReplaced,
+        ...(actor.sourceIp ? { sourceIp: actor.sourceIp } : {}),
+        createdAt: updatedAt,
+      },
     });
     if (result.status === "version_conflict") conflict();
     return result.record;
@@ -276,80 +266,76 @@ export class RuntimePolicyModule {
   }
 }
 
-type Actor = { subjectId: string; sourceIp?: string };
-
 export function defaultRuntimePolicy(config: StaticConfig): RuntimePolicy {
   return {
     policy: Object.fromEntries(
-      POLICY_KEYS.map((key) => [key, config[key]]),
+      POLICY_KEYS.map((k) => [k, config[k]]),
     ) as PolicyValues,
     email: emptyEmailSettings(),
   };
 }
 
 function parsePolicy(value: unknown): PolicyValues {
-  const input = object(value, "policy");
-  const output: Record<string, number | boolean> = {};
-  for (const key of POLICY_KEYS) {
-    const current = input[key];
-    output[key] = key.endsWith("AdminExempt")
-      ? booleanValue(current, key)
-      : nonNegativeInteger(current, key);
+  const input = requireObject(value, "policy");
+  const out: Record<string, number | boolean> = {};
+  for (const k of POLICY_KEYS) {
+    out[k] = k.endsWith("AdminExempt")
+      ? booleanValue(input[k], k)
+      : nonNegativeInteger(input[k], k);
   }
-  return output as PolicyValues;
+  return out as PolicyValues;
 }
 
-function validatePolicy(policy: PolicyValues) {
-  for (const key of POLICY_KEYS) {
-    const value = policy[key];
-    if (
-      typeof value === "number" &&
-      (key === "clientSecretDefaultGraceSeconds" ||
-      key === "clientSecretRotateMinimumIntervalSeconds"
-        ? value < 0
-        : value <= 0)
-    ) {
+function validatePolicy(p: PolicyValues) {
+  for (const k of POLICY_KEYS) {
+    const v = p[k];
+    const allowZero = NON_NEGATIVE_KEYS.has(k);
+    if (typeof v === "number" && (allowZero ? v < 0 : v <= 0)) {
       invalid(
-        `${key} must be a ${key.includes("Grace") || key.includes("Minimum") ? "non-negative" : "positive"} integer`,
-        key,
+        `${k} must be a ${allowZero ? "non-negative" : "positive"} integer`,
+        k,
       );
     }
   }
-  if (policy.sessionIdleTtlSeconds > policy.sessionTtlSeconds)
-    invalid(
+  const rules: Array<[boolean, string, string]> = [
+    [
+      p.sessionIdleTtlSeconds > p.sessionTtlSeconds,
       "session idle TTL must not exceed session TTL",
       "sessionIdleTtlSeconds",
-    );
-  if (policy.csrfTokenTtlSeconds > policy.interactionTtlSeconds)
-    invalid(
+    ],
+    [
+      p.csrfTokenTtlSeconds > p.interactionTtlSeconds,
       "CSRF token TTL must not exceed interaction TTL",
       "csrfTokenTtlSeconds",
-    );
-  if (policy.grantTtlSeconds < policy.refreshTokenTtlSeconds)
-    invalid(
+    ],
+    [
+      p.grantTtlSeconds < p.refreshTokenTtlSeconds,
       "grant TTL must not be shorter than refresh token TTL",
       "grantTtlSeconds",
-    );
-  if (
-    policy.clientSecretDefaultGraceSeconds > policy.clientSecretMaxGraceSeconds
-  )
-    invalid(
+    ],
+    [
+      p.clientSecretDefaultGraceSeconds > p.clientSecretMaxGraceSeconds,
       "default secret grace must not exceed maximum",
       "clientSecretDefaultGraceSeconds",
-    );
+    ],
+  ];
+  for (const [failed, msg, field] of rules) if (failed) invalid(msg, field);
 }
 
-function mergeEmail(current: EmailSettings, raw: unknown): EmailSettings {
-  const input = object(raw, "email");
+function mergeEmail(current: EmailSettings, raw: unknown) {
+  const input = requireObject(raw, "email");
   const provider = input["provider"];
-  if (provider !== "resend" && provider !== "smtp" && provider !== "disabled")
+  if (provider !== "resend" && provider !== "smtp" && provider !== "disabled") {
     invalid("invalid email provider", "email.provider");
-  const resend = object(input["resend"] ?? {}, "email.resend");
-  const smtp = object(input["smtp"] ?? {}, "email.smtp");
+  }
+  const resend = requireObject(input["resend"] ?? {}, "email.resend");
+  const smtp = requireObject(input["smtp"] ?? {}, "email.smtp");
+  const resendApiKey = nonEmptyString(resend["apiKey"]);
+  const smtpPassword = nonEmptyString(smtp["password"]);
   const next: EmailSettings = {
     provider,
     resend: {
-      apiKey: secret(resend["apiKey"], current.resend.apiKey),
+      apiKey: resendApiKey ?? current.resend.apiKey,
       from: fromAddress(
         resend["from"],
         current.resend.from,
@@ -369,123 +355,96 @@ function mergeEmail(current: EmailSettings, raw: unknown): EmailSettings {
           ? current.smtp.secure
           : booleanValue(smtp["secure"], "email.smtp.secure"),
       user: optionalText(smtp["user"], current.smtp.user),
-      password: secret(smtp["password"], current.smtp.password),
+      password: smtpPassword ?? current.smtp.password,
       from: fromAddress(smtp["from"], current.smtp.from, "email.smtp.from"),
     },
   };
-  return JSON.stringify({ ...current, lastVerifiedAt: undefined }) ===
-    JSON.stringify(next) && current.lastVerifiedAt
-    ? { ...next, lastVerifiedAt: current.lastVerifiedAt }
-    : next;
+  return {
+    email:
+      sameEmailConfig(current, next) && current.lastVerifiedAt
+        ? { ...next, lastVerifiedAt: current.lastVerifiedAt }
+        : next,
+    secretsReplaced: {
+      resendApiKey: Boolean(resendApiKey),
+      smtpPassword: Boolean(smtpPassword),
+    },
+  };
 }
 
-function sameEmailConfig(a: EmailSettings, b: EmailSettings) {
-  return (
-    JSON.stringify({ ...a, lastVerifiedAt: undefined }) ===
-    JSON.stringify({ ...b, lastVerifiedAt: undefined })
-  );
-}
+const sameEmailConfig = (a: EmailSettings, b: EmailSettings) =>
+  JSON.stringify({ ...a, lastVerifiedAt: undefined }) ===
+  JSON.stringify({ ...b, lastVerifiedAt: undefined });
 
-function isDangerousMetadataOrInvalidSmtpHost(host: string): boolean {
-  const trimmed = host.trim().toLowerCase();
-  if (
-    trimmed === "169.254.169.254" ||
-    trimmed === "0.0.0.0" ||
-    trimmed === "255.255.255.255" ||
-    trimmed === "metadata.google.internal" ||
-    trimmed === "instance-data" ||
-    trimmed === "::" ||
-    trimmed === "[::]" ||
-    trimmed === "fd00:ec2::254" ||
-    trimmed === "[fd00:ec2::254]"
-  ) {
-    return true;
-  }
-  if (
-    trimmed.includes("://") ||
-    trimmed.includes("/") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("@") ||
-    trimmed.includes("?") ||
-    trimmed.includes("#") ||
-    /\s/.test(trimmed)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function validateEmail(email: EmailSettings) {
-  if (
-    email.provider === "resend" &&
-    (!email.resend.apiKey || !email.resend.from)
-  )
+function validateEmail(e: EmailSettings) {
+  if (e.provider === "resend" && (!e.resend.apiKey || !e.resend.from)) {
     invalid("Resend API key and sender are required", "email.resend");
-  if (
-    email.provider === "smtp" &&
-    (!email.smtp.host || !email.smtp.port || !email.smtp.from)
-  )
+  }
+  if (e.provider === "smtp" && (!e.smtp.host || !e.smtp.port || !e.smtp.from)) {
     invalid("SMTP host, port and sender are required", "email.smtp");
-  if (email.smtp.port && email.smtp.port > 65535)
+  }
+  if (e.smtp.port && e.smtp.port > 65535)
     invalid("SMTP port must not exceed 65535", "email.smtp.port");
-  if (email.smtp.host && isDangerousMetadataOrInvalidSmtpHost(email.smtp.host))
+  const host = e.smtp.host?.trim().toLowerCase();
+  if (host && (BLOCKED_SMTP_HOSTS.has(host) || /:\/\/|[/\\@?#\s]/.test(host))) {
     invalid("SMTP host is invalid or not permitted", "email.smtp.host");
+  }
 }
 
 function emailView(
-  settings: EmailSettings,
+  s: EmailSettings,
   version: number,
   updatedAt: string | null,
 ): EmailSettingsView {
   return {
-    provider: settings.provider,
+    provider: s.provider,
     resend: {
-      from: settings.resend.from ?? "",
-      apiKeyConfigured: Boolean(settings.resend.apiKey),
+      from: s.resend.from ?? "",
+      apiKeyConfigured: Boolean(s.resend.apiKey),
     },
     smtp: {
-      host: settings.smtp.host ?? "",
-      port: settings.smtp.port ?? null,
-      secure: settings.smtp.secure ?? false,
-      user: settings.smtp.user ?? "",
-      from: settings.smtp.from ?? "",
-      passwordConfigured: Boolean(settings.smtp.password),
+      host: s.smtp.host ?? "",
+      port: s.smtp.port ?? null,
+      secure: s.smtp.secure ?? false,
+      user: s.smtp.user ?? "",
+      from: s.smtp.from ?? "",
+      passwordConfigured: Boolean(s.smtp.password),
     },
     version,
     source: version ? "database" : "default",
     verification: {
       status:
-        settings.provider === "disabled"
+        s.provider === "disabled"
           ? "not_applicable"
-          : settings.lastVerifiedAt
+          : s.lastVerifiedAt
             ? "verified"
             : "unverified",
-      verifiedAt: settings.lastVerifiedAt ?? null,
+      verifiedAt: s.lastVerifiedAt ?? null,
     },
     updatedAt,
   };
 }
 
-function object(value: unknown, field: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    invalid(`${field} must be an object`, field);
-  return value as Record<string, unknown>;
-}
 function nonNegativeInteger(value: unknown, field: string) {
   if (!Number.isInteger(value) || Number(value) < 0)
     invalid(`${field} must be a non-negative integer`, field);
   return Number(value);
 }
+
 function booleanValue(value: unknown, field: string) {
   if (typeof value !== "boolean") invalid(`${field} must be a boolean`, field);
   return value;
 }
+
+const nonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() ? value.trim() : undefined;
+
 function optionalText(value: unknown, current?: string) {
   if (value === undefined) return current;
   if (value === null) return undefined;
   if (typeof value !== "string") invalid("value must be a string");
   return value.trim() || undefined;
 }
+
 // Write-path only: stored legacy values are left untouched on read so a bad
 // historical sender never blocks startup, but every save repairs/rejects it.
 function fromAddress(
@@ -496,53 +455,28 @@ function fromAddress(
   const text = optionalText(value, current);
   if (text === undefined) return undefined;
   const normalized = normalizeEmailFromAddress(text);
-  if (!isValidEmailFromAddress(normalized))
+  if (!isValidEmailFromAddress(normalized)) {
     invalid(
       "sender must be 'email@example.com' or 'Name <email@example.com>'",
       field,
     );
+  }
   return normalized;
 }
-function secret(value: unknown, current?: string) {
-  return typeof value === "string" && value.trim() ? value.trim() : current;
-}
-function secretChanges(raw: unknown) {
-  const email = object(raw, "email");
-  const resend = object(email["resend"] ?? {}, "email.resend");
-  const smtp = object(email["smtp"] ?? {}, "email.smtp");
+
+function auditValues({ policy, email }: RuntimePolicy) {
+  const { host, port, secure, user, from } = email.smtp;
   return {
-    resendApiKey: Boolean(
-      typeof resend["apiKey"] === "string" && resend["apiKey"].trim(),
-    ),
-    smtpPassword: Boolean(
-      typeof smtp["password"] === "string" && smtp["password"].trim(),
-    ),
-  };
-}
-function auditValues(settings: RuntimePolicy) {
-  return {
-    policy: settings.policy,
+    policy,
     email: {
-      provider: settings.email.provider,
-      resend: { from: settings.email.resend.from },
-      smtp: {
-        host: settings.email.smtp.host,
-        port: settings.email.smtp.port,
-        secure: settings.email.smtp.secure,
-        user: settings.email.smtp.user,
-        from: settings.email.smtp.from,
-      },
-      verifiedAt: settings.email.lastVerifiedAt ?? null,
+      provider: email.provider,
+      resend: { from: email.resend.from },
+      smtp: { host, port, secure, user, from },
+      verifiedAt: email.lastVerifiedAt ?? null,
     },
   };
 }
-function changedFields(before: RuntimePolicy, after: RuntimePolicy) {
-  return ["policy", "email"].filter(
-    (key) =>
-      JSON.stringify(before[key as keyof RuntimePolicy]) !==
-      JSON.stringify(after[key as keyof RuntimePolicy]),
-  );
-}
+
 function conflict(): never {
   throw new ClientManagementError(
     409,
@@ -550,6 +484,7 @@ function conflict(): never {
     "runtime policy changed concurrently; reload and retry",
   );
 }
+
 function invalid(message: string, field?: string): never {
   throw new ClientManagementError(400, "invalid_request", message, field);
 }

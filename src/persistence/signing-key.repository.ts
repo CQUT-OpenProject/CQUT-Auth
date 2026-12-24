@@ -1,11 +1,9 @@
 import type { Pool } from "pg";
 import { decryptJson, encryptJson } from "../crypto.js";
-import type {
-  OidcSigningKeyRecord,
-  SigningKeyRepository,
-} from "./contracts.js";
+import type { OidcSigningKeyRecord } from "./contracts.js";
+import { toIso, toOptionalIso } from "./pg-helpers.js";
 
-export class SigningKeyRepositoryImpl implements SigningKeyRepository {
+export class SigningKeyRepositoryImpl {
   private readonly signingKeys = new Map<string, OidcSigningKeyRecord>();
 
   constructor(
@@ -13,7 +11,7 @@ export class SigningKeyRepositoryImpl implements SigningKeyRepository {
     private readonly keyEncryptionSecret: string,
   ) {}
 
-  async encryptPrivateJwk(jwk: JsonWebKey) {
+  encryptPrivateJwk(jwk: JsonWebKey) {
     return encryptJson(this.keyEncryptionSecret, jwk);
   }
 
@@ -26,28 +24,11 @@ export class SigningKeyRepositoryImpl implements SigningKeyRepository {
       return key;
     }
     await pool.query(
-      `
-      insert into oidc_signing_keys (
-        kid,
-        alg,
-        use,
-        public_jwk,
-        private_jwk_ciphertext,
-        status,
-        created_at,
-        activated_at,
-        retired_at
-      )
-      values ($1, $2, $3, $4::jsonb, $5, $6, $7::timestamptz, $8::timestamptz, $9::timestamptz)
-      on conflict (kid) do update
-      set alg = excluded.alg,
-          use = excluded.use,
-          public_jwk = excluded.public_jwk,
-          private_jwk_ciphertext = excluded.private_jwk_ciphertext,
-          status = excluded.status,
-          activated_at = excluded.activated_at,
-          retired_at = excluded.retired_at
-      `,
+      `insert into oidc_signing_keys (kid, alg, use, public_jwk, private_jwk_ciphertext, status, created_at, activated_at, retired_at)
+       values ($1,$2,$3,$4::jsonb,$5,$6,$7::timestamptz,$8::timestamptz,$9::timestamptz)
+       on conflict (kid) do update set alg=excluded.alg, use=excluded.use, public_jwk=excluded.public_jwk,
+         private_jwk_ciphertext=excluded.private_jwk_ciphertext, status=excluded.status,
+         activated_at=excluded.activated_at, retired_at=excluded.retired_at`,
       [
         key.kid,
         key.alg,
@@ -65,62 +46,48 @@ export class SigningKeyRepositoryImpl implements SigningKeyRepository {
 
   async listSigningKeys(
     statuses: Array<OidcSigningKeyRecord["status"]> = ["active", "retiring"],
-  ) {
+  ): Promise<OidcSigningKeyRecord[]> {
     const pool = this.poolProvider();
     if (!pool) {
       return [...this.signingKeys.values()]
-        .filter((item) => statuses.includes(item.status))
+        .filter((i) => statuses.includes(i.status))
         .sort(
-          (left, right) =>
-            left.status.localeCompare(right.status) ||
-            right.createdAt.localeCompare(left.createdAt),
+          (a, b) =>
+            a.status.localeCompare(b.status) ||
+            b.createdAt.localeCompare(a.createdAt),
         );
     }
-    const result = await pool.query(
-      `
-      select * from oidc_signing_keys
-      where status = any($1::text[])
-      order by case when status = 'active' then 0 else 1 end, created_at desc
-      `,
+    const res = await pool.query(
+      "select * from oidc_signing_keys where status = any($1::text[]) order by case when status = 'active' then 0 else 1 end, created_at desc",
       [statuses],
     );
-    return result.rows.map((row: Record<string, unknown>) => ({
-      kid: String(row["kid"]),
-      alg: String(row["alg"]),
-      use: String(row["use"]),
-      publicJwk: row["public_jwk"] as JsonWebKey,
-      privateJwkCiphertext: String(row["private_jwk_ciphertext"]),
-      status: row["status"] as OidcSigningKeyRecord["status"],
-      createdAt: toIsoString(row["created_at"])!,
-      activatedAt: toIsoString(row["activated_at"]),
-      retiredAt: toIsoString(row["retired_at"]),
+    return res.rows.map((r: Record<string, unknown>) => ({
+      kid: String(r["kid"]),
+      alg: String(r["alg"]),
+      use: String(r["use"]),
+      publicJwk: r["public_jwk"] as JsonWebKey,
+      privateJwkCiphertext: String(r["private_jwk_ciphertext"]),
+      status: r["status"] as OidcSigningKeyRecord["status"],
+      createdAt: toIso(r["created_at"]),
+      activatedAt: toOptionalIso(r["activated_at"]),
+      retiredAt: toOptionalIso(r["retired_at"]),
     }));
   }
 
   async loadPrivateSigningJwks(
     statuses: Array<OidcSigningKeyRecord["status"]> = ["active", "retiring"],
-  ) {
+  ): Promise<Array<JsonWebKey & { kid: string; alg: string; use: string }>> {
     const keys = await this.listSigningKeys(statuses);
-    const decryptedKeys = await Promise.all(
-      keys.map(async (key) => ({
+    return Promise.all(
+      keys.map(async (k) => ({
         ...(await decryptJson<JsonWebKey>(
           this.keyEncryptionSecret,
-          key.privateJwkCiphertext,
+          k.privateJwkCiphertext,
         )),
-        use: key.use,
-        alg: key.alg,
-        kid: key.kid,
+        use: k.use,
+        alg: k.alg,
+        kid: k.kid,
       })),
     );
-    return decryptedKeys as Array<
-      JsonWebKey & { kid: string; alg: string; use: string }
-    >;
   }
-}
-
-function toIsoString(value: unknown): string | undefined {
-  if (!value) return undefined;
-  return (
-    value instanceof Date ? value : new Date(String(value))
-  ).toISOString();
 }

@@ -1,54 +1,45 @@
 import React, { useState } from "react";
-import {
-  Table,
-  Button,
-  Card,
-  Modal,
-  Form,
-  Input,
-  Space,
-  Typography,
-  App as AntdApp,
-} from "antd";
-import { PlusOutlined, LoginOutlined } from "@ant-design/icons";
+import { useNavigate } from "react-router";
+import { App as AntdApp, Button, Card, Space, Table, Typography } from "antd";
+import { LoginOutlined, PlusOutlined } from "@ant-design/icons";
+import { projectRoles } from "../project-roles";
 import { useProject } from "../../contexts/project-context";
 import { ProjectStatusTag } from "../../components/status/Tags";
-import { useNavigate } from "react-router";
 import { useBreakpoint } from "../../hooks/useBreakpoint";
-import { request } from "../../api/client";
+import { errorMessage, jsonRequest, projectPath } from "../../api/client";
+import type { Project } from "../../api/types";
+import { ProjectFormModal, type ProjectFormValues } from "./ProjectFormModal";
 
 export const ProjectList: React.FC = () => {
   const { projects, loading, refreshProjects, selectProject } = useProject();
   const [createVisible, setCreateVisible] = useState(false);
-  const [form] = Form.useForm();
+  const [creating, setCreating] = useState(false);
   const navigate = useNavigate();
   const { isMobile } = useBreakpoint();
   const { message } = AntdApp.useApp();
-  const visibleProjects = projects.filter(
-    (project) => project.projectId !== "system",
-  );
+  const visibleProjects = projects.filter((p) => p.projectId !== "system");
 
-  const handleCreate = async (values: any) => {
+  const handleCreate = async (values: ProjectFormValues) => {
+    if (creating) return;
+    setCreating(true);
     try {
-      await request("/projects", {
-        method: "POST",
-        body: JSON.stringify({
-          name: values.name,
-          description: values.description || "",
-        }),
+      await jsonRequest("/projects", "POST", {
+        name: values.name,
+        description: values.description || "",
       });
-      message.success("项目创建成功！");
+      message.success("已创建项目");
       setCreateVisible(false);
-      form.resetFields();
       await refreshProjects();
-    } catch (error: any) {
-      message.error(error.message || "创建项目失败");
+    } catch (error) {
+      message.error(errorMessage(error, "创建项目失败"));
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleEnter = (projectId: string) => {
     selectProject(projectId);
-    void navigate(`/projects/${encodeURIComponent(projectId)}/overview`);
+    void navigate(projectPath(projectId, "/overview"));
   };
 
   const columns = [
@@ -56,16 +47,11 @@ export const ProjectList: React.FC = () => {
       title: "项目名称",
       dataIndex: "name",
       key: "name",
-      render: (text: string, record: any) => (
-        <Space direction="vertical" size={0}>
+      render: (text: string, record: Project) => (
+        <Space orientation="vertical" size={0}>
           <Typography.Link onClick={() => handleEnter(record.projectId)} strong>
             {text}
           </Typography.Link>
-          {record.projectId === "system" && (
-            <Typography.Text type="danger" style={{ fontSize: "12px" }}>
-              [系统项目]
-            </Typography.Text>
-          )}
         </Space>
       ),
     },
@@ -73,13 +59,16 @@ export const ProjectList: React.FC = () => {
       title: "当前角色",
       dataIndex: "role",
       key: "role",
-      render: (role: string | null) => role ?? "管理员 (全局)",
+      render: (role: Project["role"]) =>
+        role ? projectRoles[role] : "全局管理员",
     },
     {
       title: "状态",
       dataIndex: "status",
       key: "status",
-      render: (status: any) => <ProjectStatusTag status={status} />,
+      render: (status: Project["status"]) => (
+        <ProjectStatusTag status={status} />
+      ),
     },
     {
       title: "描述",
@@ -91,23 +80,19 @@ export const ProjectList: React.FC = () => {
     {
       title: "操作",
       key: "action",
-      render: (_: any, record: any) => (
+      render: (_: unknown, record: Project) => (
         <Button
           type="primary"
           ghost
           icon={<LoginOutlined />}
           onClick={() => handleEnter(record.projectId)}
-          size={isMobile ? "small" : "middle"}
+          size={isMobile ? "small" : "medium"}
         >
           {isMobile ? "进入" : "进入项目"}
         </Button>
       ),
     },
-  ].filter((col) => {
-    // Hide description column on mobile
-    if (isMobile && col.key === "description") return false;
-    return true;
-  });
+  ].filter((col) => !(isMobile && col.key === "description"));
 
   return (
     <Card
@@ -131,26 +116,16 @@ export const ProjectList: React.FC = () => {
         scroll={{ x: isMobile ? "max-content" : undefined }}
       />
 
-      <Modal
-        title="创建新项目"
+      <ProjectFormModal
         open={createVisible}
-        onCancel={() => setCreateVisible(false)}
-        onOk={() => form.submit()}
-        destroyOnHidden
-      >
-        <Form form={form} layout="vertical" onFinish={handleCreate}>
-          <Form.Item
-            label="项目名称"
-            name="name"
-            rules={[{ required: true, message: "请输入项目名称" }]}
-          >
-            <Input maxLength={100} />
-          </Form.Item>
-          <Form.Item label="描述" name="description">
-            <Input.TextArea maxLength={1000} showCount rows={3} />
-          </Form.Item>
-        </Form>
-      </Modal>
+        title="创建项目"
+        okText="创建"
+        confirmLoading={creating}
+        onCancel={() => {
+          if (!creating) setCreateVisible(false);
+        }}
+        onSubmit={handleCreate}
+      />
     </Card>
   );
 };

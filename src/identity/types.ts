@@ -17,10 +17,7 @@ export type VerificationIdentity = {
   identityHash?: string | undefined;
 };
 
-export type VerifyCredentialsInput = {
-  account: string;
-  password: string;
-};
+export type VerifyCredentialsInput = { account: string; password: string };
 
 export interface CampusVerifierProvider {
   readonly name: string;
@@ -33,8 +30,6 @@ export type InteractiveLoginInput = {
   provider: string;
   account: string;
   password: string;
-  ip: string;
-  userAgent?: string | undefined;
 };
 
 export type AuthenticatedPrincipal = {
@@ -76,3 +71,25 @@ export type SubjectProfileRecord = {
   emailVerified: boolean;
   updatedAt: string;
 };
+
+export interface IdentityStore {
+  findSubject(subjectId: string): Promise<SubjectRecord | null>;
+  findIdentity(
+    provider: string,
+    identityKey: string,
+  ): Promise<SubjectIdentityRecord | null>;
+  createSubjectWithIdentity(
+    subject: SubjectRecord,
+    identity: SubjectIdentityRecord,
+  ): Promise<SubjectIdentityRecord>;
+  updateIdentity(
+    provider: string,
+    identityKey: string,
+    patch: Pick<
+      SubjectIdentityRecord,
+      "schoolUid" | "currentStudentStatus" | "school" | "updatedAt"
+    >,
+  ): Promise<SubjectIdentityRecord>;
+  getProfile(subjectId: string): Promise<SubjectProfileRecord | null>;
+  upsertProfile(profile: SubjectProfileRecord): Promise<SubjectProfileRecord>;
+}

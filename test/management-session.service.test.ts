@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { test, vi } from "vite-plus/test";
-import { readConfig } from "../src/config.js";
 import { ManagementSessionService } from "../src/management/management-session.service.js";
-import { createPersistence } from "../src/persistence/persistence.js";
 import { sha256 } from "../src/utils.js";
 import { ManagementSessionRepositoryImpl } from "../src/persistence/management-session.repository.js";
+import { createTestPersistence, seedTestSubject } from "./oidc-op.helpers.js";
 
 test("login does not synchronously sweep expired sessions", async () => {
   const sessions = new ManagementSessionRepositoryImpl(() => undefined);
@@ -40,14 +39,7 @@ test("session cleanup bounds each batch and preserves active sessions", async ()
 
 test("persistence schedules session cleanup and stops it on close", async () => {
   vi.useFakeTimers();
-  const modules = await createPersistence(
-    readConfig({
-      APP_ENV: "test",
-      AUTH_PROVIDER: "mock",
-      OIDC_KEY_ENCRYPTION_SECRET: "test-session-key",
-      OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-session-artifact",
-    }),
-  );
+  const modules = await createTestPersistence();
   const cleanup = vi.spyOn(modules.sessions, "deleteExpiredManagementSessions");
   try {
     await vi.advanceTimersByTimeAsync(60_000);
@@ -62,34 +54,13 @@ test("persistence schedules session cleanup and stops it on close", async () => 
 });
 
 test("management sessions persist only a token hash and expire on idle timeout", async () => {
-  const modules = await createPersistence(
-    readConfig({
-      APP_ENV: "test",
-      AUTH_PROVIDER: "mock",
-      OIDC_KEY_ENCRYPTION_SECRET: "test-session-key",
-      OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-session-artifact",
-    }),
-  );
+  const modules = await createTestPersistence();
   let now = new Date("2026-01-01T00:00:00.000Z");
   try {
-    await modules.identity.createSubjectWithIdentity(
-      {
-        subjectId: "subj_session",
-        status: "active",
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-      },
-      {
-        subjectId: "subj_session",
-        provider: "mock",
-        schoolUid: "session-user",
-        identityKey: "mock:session-user",
-        currentStudentStatus: "active",
-        school: "cqut",
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-      },
-    );
+    await seedTestSubject(modules.identity, "subj_session", {
+      schoolUid: "session-user",
+      now: now.toISOString(),
+    });
     const sessions = new ManagementSessionService(
       modules.sessions,
       modules.identity,
@@ -129,34 +100,13 @@ test("management sessions persist only a token hash and expire on idle timeout",
 });
 
 test("management session create revokes prior sessions for the same subject", async () => {
-  const modules = await createPersistence(
-    readConfig({
-      APP_ENV: "test",
-      AUTH_PROVIDER: "mock",
-      OIDC_KEY_ENCRYPTION_SECRET: "test-session-key",
-      OIDC_ARTIFACT_ENCRYPTION_SECRET: "test-session-artifact",
-    }),
-  );
-  let now = new Date("2026-01-01T00:00:00.000Z");
+  const modules = await createTestPersistence();
+  const now = new Date("2026-01-01T00:00:00.000Z");
   try {
-    await modules.identity.createSubjectWithIdentity(
-      {
-        subjectId: "subj_relogin",
-        status: "active",
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-      },
-      {
-        subjectId: "subj_relogin",
-        provider: "mock",
-        schoolUid: "relogin-user",
-        identityKey: "mock:relogin-user",
-        currentStudentStatus: "active",
-        school: "cqut",
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-      },
-    );
+    await seedTestSubject(modules.identity, "subj_relogin", {
+      schoolUid: "relogin-user",
+      now: now.toISOString(),
+    });
     let tokenCounter = 0;
     const sessions = new ManagementSessionService(
       modules.sessions,

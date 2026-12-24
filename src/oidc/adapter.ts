@@ -12,7 +12,7 @@ const internalGenerationKey = "__cqutAuthorizationGeneration";
 const internalClientIdKey = "__cqutAuthorizationClientId";
 
 function providerClientMetadata(client: ActiveOidcClientRecord) {
-  const metadata: Record<string, unknown> = {
+  return {
     client_id: client.clientId,
     client_name: client.displayName,
     application_type: "web",
@@ -25,12 +25,13 @@ function providerClientMetadata(client: ActiveOidcClientRecord) {
     allowRefreshTokenForPublicClient: client.allowRefreshTokenForPublicClient,
     clientSecretDigests: client.clientSecretDigests,
     requirePkce: client.requirePkce,
+    ...(client.clientType === "web"
+      ? {
+          client_secret: `placeholder:${client.clientId}`,
+          client_secret_expires_at: 0,
+        }
+      : {}),
   };
-  if (client.clientType === "web") {
-    metadata["client_secret"] = `placeholder:${client.clientId}`;
-    metadata["client_secret_expires_at"] = 0;
-  }
-  return metadata;
 }
 
 export function createAdapter(persistence: {
@@ -39,21 +40,13 @@ export function createAdapter(persistence: {
 }) {
   const { artifacts, clients } = persistence;
   return class PostgresAdapter {
-    readonly modelName: string;
+    constructor(readonly modelName: string) {}
 
-    constructor(modelName: string) {
-      this.modelName = modelName;
-    }
-
-    async upsert(
-      id: string,
-      payload: Record<string, unknown>,
-      expiresIn: number,
-    ) {
+    upsert(id: string, payload: Record<string, unknown>, expiresIn: number) {
       if (this.modelName === "Client") {
         throw new Error("Client adapter upsert is disabled in managed profile");
       }
-      await artifacts.upsertArtifact(
+      return artifacts.upsertArtifact(
         `${this.modelName}:${id}`,
         this.modelName,
         payload,
@@ -67,9 +60,7 @@ export function createAdapter(persistence: {
     async find(id: string) {
       if (this.modelName === "Client") {
         const client = await clients.findOidcClient(id);
-        if (!client || client.lifecycleStatus !== "active") {
-          return undefined;
-        }
+        if (!client || client.lifecycleStatus !== "active") return undefined;
         captureAuthorizationGeneration(
           client.clientId,
           client.authorizationGeneration,
@@ -85,10 +76,7 @@ export function createAdapter(persistence: {
       const payload = this.captureArtifactContext(
         await artifacts.findArtifactByUid(uid, this.modelName),
       );
-      if (!payload || payload["kind"] !== this.modelName) {
-        return undefined;
-      }
-      return payload;
+      return payload?.["kind"] === this.modelName ? payload : undefined;
     }
 
     async findByUserCode(userCode: string) {
@@ -97,16 +85,16 @@ export function createAdapter(persistence: {
       );
     }
 
-    async destroy(id: string) {
-      await artifacts.destroyArtifact(`${this.modelName}:${id}`);
+    destroy(id: string) {
+      return artifacts.destroyArtifact(`${this.modelName}:${id}`);
     }
 
-    async consume(id: string) {
-      await artifacts.consumeArtifact(`${this.modelName}:${id}`);
+    consume(id: string) {
+      return artifacts.consumeArtifact(`${this.modelName}:${id}`);
     }
 
-    async revokeByGrantId(grantId: string) {
-      await artifacts.revokeArtifactsByGrantId(grantId);
+    revokeByGrantId(grantId: string) {
+      return artifacts.revokeArtifactsByGrantId(grantId);
     }
 
     captureArtifactContext(payload: Record<string, unknown> | undefined) {

@@ -13,16 +13,14 @@ async function bootstrap() {
     );
   }
   const server = app.listen(state.config.port);
-  process.on("SIGINT", async () => {
+  const shutdown = async () => {
     server.close();
     await state.close();
     process.exit(0);
-  });
-  process.on("SIGTERM", async () => {
-    server.close();
-    await state.close();
-    process.exit(0);
-  });
+  };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, shutdown);
+  }
 }
 
 void bootstrap();

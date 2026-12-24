@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   Alert,
+  App as AntdApp,
   Button,
   Card,
   Collapse,
@@ -12,8 +13,6 @@ import {
   Spin,
   Switch,
   Typography,
-  Modal,
-  message,
 } from "antd";
 import {
   ReloadOutlined,
@@ -21,29 +20,30 @@ import {
   SendOutlined,
   SettingOutlined,
 } from "@ant-design/icons";
-import { request } from "../../api/client";
+import { errorMessage, jsonRequest, request } from "../../api/client";
 import type { EmailProviderKind, RuntimePolicyView } from "../../api/types";
 
 const { Text } = Typography;
 const SECRET_PLACEHOLDER = "已配置（留空则保持不变）";
 const FROM_EXAMPLE = "Cialli Dev <noreply@example.com>";
 const FROM_HINT = `支持 email@example.com 或 Name <email@example.com>（名称与 < 之间需有空格），示例：${FROM_EXAMPLE}`;
+const ZERO_MIN_KEYS = new Set([
+  "clientSecretDefaultGraceSeconds",
+  "clientSecretRotateMinimumIntervalSeconds",
+]);
 
 const fromAddressRules = [
   { required: true, message: "请输入发件人地址" },
   {
     validator: (_: unknown, value: string) => {
       const text = (value ?? "").trim();
-      if (
-        !text ||
+      return !text ||
         /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(text) ||
         /^.*\S\s*<\s*[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+\s*>$/.test(text)
-      ) {
-        return Promise.resolve();
-      }
-      return Promise.reject(
-        new Error(`格式应为 email@example.com 或 Name <email@example.com>`),
-      );
+        ? Promise.resolve()
+        : Promise.reject(
+            new Error("格式应为 email@example.com 或 Name <email@example.com>"),
+          );
     },
   },
 ];
@@ -109,6 +109,7 @@ const groups = [
 ] as const;
 
 export const SystemSettings: React.FC = () => {
+  const { message, modal } = AntdApp.useApp();
   const [form] = Form.useForm();
   const [view, setView] = useState<RuntimePolicyView>();
   const [error, setError] = useState("");
@@ -120,23 +121,24 @@ export const SystemSettings: React.FC = () => {
 
   const load = useCallback(async () => {
     try {
-      const result = await request<{ settings: RuntimePolicyView }>(
+      const { settings } = await request<{ settings: RuntimePolicyView }>(
         "/settings/runtime-policy",
       );
-      setView(result.settings);
+      setView(settings);
       form.setFieldsValue({
-        policy: result.settings.policy,
+        policy: settings.policy,
         email: {
-          provider: result.settings.email.provider,
-          resend: { from: result.settings.email.resend.from, apiKey: "" },
-          smtp: { ...result.settings.email.smtp, password: "" },
+          provider: settings.email.provider,
+          resend: { from: settings.email.resend.from, apiKey: "" },
+          smtp: { ...settings.email.smtp, password: "" },
         },
       });
       setError("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "读取失败");
+      setError(errorMessage(reason, "读取失败"));
     }
   }, [form]);
+
   useEffect(() => {
     void load();
   }, [load]);
@@ -145,21 +147,19 @@ export const SystemSettings: React.FC = () => {
     if (!view) return;
     setSaving(true);
     try {
-      const result = await request<{ settings: RuntimePolicyView }>(
+      const { settings } = await jsonRequest<{ settings: RuntimePolicyView }>(
         "/settings/runtime-policy",
+        "PUT",
         {
-          method: "PUT",
-          body: JSON.stringify({
-            expectedVersion: view.version,
-            policy: values.policy,
-            email: values.email,
-          }),
+          expectedVersion: view.version,
+          policy: values.policy,
+          email: values.email,
         },
       );
-      setView(result.settings);
+      setView(settings);
       await load();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "保存失败");
+      setError(errorMessage(reason, "保存失败"));
     } finally {
       setSaving(false);
     }
@@ -168,34 +168,28 @@ export const SystemSettings: React.FC = () => {
   const sendTest = async () => {
     if (!view) return;
     const recipient = (form.getFieldValue("testRecipient") ?? "").trim();
-    if (!recipient) {
-      setError("请先填写测试收件人邮箱，如 yourname@example.com");
-      return;
-    }
+    if (!recipient)
+      return setError("请先填写测试收件人邮箱，如 yourname@example.com");
     try {
-      // 把表单当前填写的邮件配置随请求发送：后端会与已保存的密钥合并后
-      // 直接测试这份配置，无需先保存。
-      const result = await request<{ settings: RuntimePolicyView }>(
+      const { settings } = await jsonRequest<{ settings: RuntimePolicyView }>(
         "/settings/runtime-policy/email/test",
+        "POST",
         {
-          method: "POST",
-          body: JSON.stringify({
-            expectedVersion: view.version,
-            recipient,
-            email: form.getFieldValue("email"),
-          }),
+          expectedVersion: view.version,
+          recipient,
+          email: form.getFieldValue("email"),
         },
       );
-      setView(result.settings);
+      setView(settings);
       setError("");
       message.success(`测试邮件已发送至 ${recipient}，请查收`);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "测试发送失败");
+      setError(errorMessage(reason, "测试发送失败"));
     }
   };
 
-  const restart = () => {
-    Modal.confirm({
+  const restart = () =>
+    modal.confirm({
       title: "确认重启服务？",
       content: "服务会短暂不可用，保存的系统设置将在重启后生效。",
       okText: "重启",
@@ -204,16 +198,131 @@ export const SystemSettings: React.FC = () => {
       onOk: async () => {
         setRestarting(true);
         try {
-          await request("/settings/runtime-policy/restart", { method: "POST" });
+          await jsonRequest("/settings/runtime-policy/restart", "POST");
         } catch (reason) {
           setRestarting(false);
-          setError(reason instanceof Error ? reason.message : "重启失败");
+          setError(errorMessage(reason, "重启失败"));
         }
       },
     });
-  };
 
   if (!view && !error) return <Spin />;
+
+  const emailPanel = (
+    <>
+      <Form.Item
+        name={["email", "provider"]}
+        label="发送通道"
+        rules={[{ required: true }]}
+      >
+        <Select
+          options={[
+            { value: "resend", label: "Resend" },
+            { value: "smtp", label: "SMTP" },
+            { value: "disabled", label: "停用" },
+          ]}
+        />
+      </Form.Item>
+      {provider === "resend" && (
+        <Form.Item
+          name={["email", "resend", "apiKey"]}
+          label="Resend API Key"
+          extra={
+            view?.email.resend.apiKeyConfigured
+              ? SECRET_PLACEHOLDER
+              : "尚未配置"
+          }
+        >
+          <Input.Password />
+        </Form.Item>
+      )}
+      {provider === "smtp" && (
+        <>
+          <Form.Item
+            name={["email", "smtp", "host"]}
+            label="SMTP 主机"
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name={["email", "smtp", "port"]}
+            label="端口"
+            rules={[{ required: true }]}
+          >
+            <InputNumber min={1} max={65535} />
+          </Form.Item>
+          <Form.Item
+            name={["email", "smtp", "secure"]}
+            label="TLS"
+            valuePropName="checked"
+          >
+            <Switch />
+          </Form.Item>
+          <Form.Item name={["email", "smtp", "user"]} label="用户名">
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name={["email", "smtp", "password"]}
+            label="密码"
+            extra={
+              view?.email.smtp.passwordConfigured
+                ? SECRET_PLACEHOLDER
+                : undefined
+            }
+          >
+            <Input.Password />
+          </Form.Item>
+        </>
+      )}
+      {(provider === "resend" || provider === "smtp") && (
+        <Form.Item
+          name={["email", provider, "from"]}
+          label="发件人"
+          rules={fromAddressRules}
+          extra={FROM_HINT}
+        >
+          <Input placeholder={FROM_EXAMPLE} />
+        </Form.Item>
+      )}
+      {provider !== "disabled" && (
+        <Space className="responsive-setting-test" align="end">
+          <Form.Item
+            name="testRecipient"
+            label="测试收件人"
+            rules={[
+              {
+                type: "email",
+                message: "请输入合法邮箱地址，如 yourname@example.com",
+              },
+            ]}
+            extra="测试将直接使用上方当前填写的配置（密钥留空时沿用已保存的密钥）"
+          >
+            <Input placeholder="yourname@example.com" />
+          </Form.Item>
+          <Button icon={<SendOutlined />} onClick={() => void sendTest()}>
+            测试当前填写配置
+          </Button>
+        </Space>
+      )}
+    </>
+  );
+
+  const exemptPanel = (
+    <Space orientation="vertical">
+      {(
+        [
+          ["managementProjectQuotaAdminExempt", "管理员豁免项目配额"],
+          ["managementClientQuotaAdminExempt", "管理员豁免客户端配额"],
+        ] as const
+      ).map(([key, label]) => (
+        <Form.Item key={key} name={["policy", key]} valuePropName="checked">
+          <Switch /> <Text>{label}</Text>
+        </Form.Item>
+      ))}
+    </Space>
+  );
+
   return (
     <Card
       title={
@@ -223,22 +332,22 @@ export const SystemSettings: React.FC = () => {
         </Space>
       }
     >
-      <Space direction="vertical" size="large" style={{ width: "100%" }}>
-        {error && <Alert type="error" showIcon message={error} />}
+      <Space orientation="vertical" size="large" style={{ width: "100%" }}>
+        {error && <Alert type="error" showIcon title={error} />}
         {view?.restartRequired && (
           <Alert
             type="warning"
             showIcon
-            message="配置已保存，重启服务后生效"
+            title="配置已保存，重启服务后生效"
             description={`当前进程版本 ${view.loadedVersion}，数据库版本 ${view.version}`}
           />
         )}
         <Alert
           type="info"
           showIcon
-          message="所有配置保存后，重启生效；密钥只加密存储且不会回显。"
+          title="重启服务后配置生效。密钥会加密保存，保存后无法查看。"
         />
-        <Form form={form} layout="vertical" onFinish={save}>
+        <Form form={form} layout="vertical" onFinish={(v) => void save(v)}>
           <Collapse
             defaultActiveKey={["email"]}
             items={[
@@ -246,117 +355,7 @@ export const SystemSettings: React.FC = () => {
                 key: "email",
                 label: "邮件发送",
                 forceRender: true,
-                children: (
-                  <>
-                    <Form.Item
-                      name={["email", "provider"]}
-                      label="发送通道"
-                      rules={[{ required: true }]}
-                    >
-                      <Select
-                        options={[
-                          { value: "resend", label: "Resend" },
-                          { value: "smtp", label: "SMTP" },
-                          { value: "disabled", label: "停用" },
-                        ]}
-                      />
-                    </Form.Item>
-                    {provider === "resend" && (
-                      <>
-                        <Form.Item
-                          name={["email", "resend", "apiKey"]}
-                          label="Resend API Key"
-                          extra={
-                            view?.email.resend.apiKeyConfigured
-                              ? SECRET_PLACEHOLDER
-                              : "尚未配置"
-                          }
-                        >
-                          <Input.Password />
-                        </Form.Item>
-                        <Form.Item
-                          name={["email", "resend", "from"]}
-                          label="发件人"
-                          rules={fromAddressRules}
-                          extra={FROM_HINT}
-                        >
-                          <Input placeholder={FROM_EXAMPLE} />
-                        </Form.Item>
-                      </>
-                    )}
-                    {provider === "smtp" && (
-                      <>
-                        <Form.Item
-                          name={["email", "smtp", "host"]}
-                          label="SMTP 主机"
-                          rules={[{ required: true }]}
-                        >
-                          <Input />
-                        </Form.Item>
-                        <Form.Item
-                          name={["email", "smtp", "port"]}
-                          label="端口"
-                          rules={[{ required: true }]}
-                        >
-                          <InputNumber min={1} max={65535} />
-                        </Form.Item>
-                        <Form.Item
-                          name={["email", "smtp", "secure"]}
-                          label="TLS"
-                          valuePropName="checked"
-                        >
-                          <Switch />
-                        </Form.Item>
-                        <Form.Item
-                          name={["email", "smtp", "user"]}
-                          label="用户名"
-                        >
-                          <Input />
-                        </Form.Item>
-                        <Form.Item
-                          name={["email", "smtp", "password"]}
-                          label="密码"
-                          extra={
-                            view?.email.smtp.passwordConfigured
-                              ? SECRET_PLACEHOLDER
-                              : undefined
-                          }
-                        >
-                          <Input.Password />
-                        </Form.Item>
-                        <Form.Item
-                          name={["email", "smtp", "from"]}
-                          label="发件人"
-                          rules={fromAddressRules}
-                          extra={FROM_HINT}
-                        >
-                          <Input placeholder={FROM_EXAMPLE} />
-                        </Form.Item>
-                      </>
-                    )}
-                    {provider !== "disabled" && (
-                      <Space className="responsive-setting-test" align="end">
-                        <Form.Item
-                          name="testRecipient"
-                          label="测试收件人"
-                          rules={[
-                            {
-                              type: "email",
-                              message:
-                                "请输入合法邮箱地址，如 yourname@example.com",
-                            },
-                          ]}
-                          extra="测试将直接使用上方当前填写的配置（密钥留空时沿用已保存的密钥）"
-                        >
-                          <Input placeholder="yourname@example.com" />
-                        </Form.Item>
-                        <Button icon={<SendOutlined />} onClick={sendTest}>
-                          测试当前填写配置
-                        </Button>
-                      </Space>
-                    )}
-                  </>
-                ),
+                children: emailPanel,
               },
               ...groups.map(([title, fields]) => ({
                 key: title,
@@ -379,12 +378,7 @@ export const SystemSettings: React.FC = () => {
                         rules={[{ required: true }]}
                       >
                         <InputNumber
-                          min={
-                            key === "clientSecretDefaultGraceSeconds" ||
-                            key === "clientSecretRotateMinimumIntervalSeconds"
-                              ? 0
-                              : 1
-                          }
+                          min={ZERO_MIN_KEYS.has(key) ? 0 : 1}
                           style={{ width: "100%" }}
                         />
                       </Form.Item>
@@ -396,22 +390,7 @@ export const SystemSettings: React.FC = () => {
                 key: "exempt",
                 label: "管理员豁免",
                 forceRender: true,
-                children: (
-                  <Space direction="vertical">
-                    <Form.Item
-                      name={["policy", "managementProjectQuotaAdminExempt"]}
-                      valuePropName="checked"
-                    >
-                      <Switch /> <Text>管理员豁免项目配额</Text>
-                    </Form.Item>
-                    <Form.Item
-                      name={["policy", "managementClientQuotaAdminExempt"]}
-                      valuePropName="checked"
-                    >
-                      <Switch /> <Text>管理员豁免客户端配额</Text>
-                    </Form.Item>
-                  </Space>
-                ),
+                children: exemptPanel,
               },
             ]}
           />

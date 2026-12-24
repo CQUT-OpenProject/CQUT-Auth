@@ -20,20 +20,25 @@ minimumReleaseAgeExclude:
   - "@voidzero-dev/*"
   - oxlint
   - "@oxlint/*"
-  - oxlint-tsgolint
-  - "@oxlint-tsgolint/*"
+  - tsrs@7.1.0
+  - "@tsrs/*"
   - oxfmt
   - "@oxfmt/*"
   - vitest
   - "@vitest/*"
 trustPolicy: no-downgrade
-onlyBuiltDependencies:
-  - esbuild
+allowBuilds:
+  esbuild: true
+  vue-demi: false
 overrides:
   lodash: ^4.18.0
   path-to-regexp: ^8.4.0
   chokidar: ^3.6.0
+  qs: ^6.17.2
+  papaparse: ^5.7.2
+  parse5: ^8.1.1
   vite@*: "catalog:"
+  "@refinedev/react-router>react-router:peer": "^7.0.2 || ^8.0.0"
 supportedArchitectures:
   os:
     - current
@@ -46,10 +51,5 @@ supportedArchitectures:
     - current
     - musl
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@1.0.0
-  vite-plus: 1.0.0
-peerDependencyRules:
-  allowAny:
-    - vite
-  allowedVersions:
-    vite: "*"
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
+  vite-plus: 1.12.0

@@ -1,9 +1,3 @@
-/**
- * Runtime-editable email delivery settings. The full shape (including secrets)
- * is what gets encrypted at rest and consumed by the sender; the *View shape is
- * the redacted projection returned to the management API — secrets are never
- * echoed back, only a boolean flag indicating whether one is configured.
- */
 export type EmailProviderKind = "resend" | "smtp" | "disabled";
 
 export type ResendEmailSettings = {
@@ -27,14 +21,9 @@ export type EmailSettings = {
   lastVerifiedAt?: string | undefined;
 };
 
-export type EmailSettingsSource = "database" | "default";
-
 export type EmailSettingsView = {
   provider: EmailProviderKind;
-  resend: {
-    from: string;
-    apiKeyConfigured: boolean;
-  };
+  resend: { from: string; apiKeyConfigured: boolean };
   smtp: {
     host: string;
     port: number | null;
@@ -44,7 +33,7 @@ export type EmailSettingsView = {
     passwordConfigured: boolean;
   };
   version: number;
-  source: EmailSettingsSource;
+  source: "database" | "default";
   verification: {
     status: "verified" | "unverified" | "not_applicable";
     verifiedAt: string | null;
@@ -53,9 +42,5 @@ export type EmailSettingsView = {
 };
 
 export function emptyEmailSettings(): EmailSettings {
-  return {
-    provider: "disabled",
-    resend: {},
-    smtp: {},
-  };
+  return { provider: "disabled", resend: {}, smtp: {} };
 }
